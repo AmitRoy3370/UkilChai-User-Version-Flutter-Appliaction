@@ -56,7 +56,7 @@ class CopyrightServiceSelectionScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 16),
-              _serviceCard(
+              /*_serviceCard(
                 context,
                 icon: Icons.public,
                 iconColor: const Color(0xFF6A1B9A),
@@ -69,7 +69,7 @@ class CopyrightServiceSelectionScreen extends StatelessWidget {
                     builder: (_) => const AllCopyrightScreen(),
                   ),
                 ),
-              ),
+              ),*/
             ],
           ),
         ),

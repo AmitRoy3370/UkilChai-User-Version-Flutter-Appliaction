@@ -38,6 +38,10 @@ class _PostCardHomePageState extends State<PostCardHomePage> {
     });
   }
 
+  // 👇 ADDED: Helper getter to check if title exists and is not empty
+  bool get _hasTitle =>
+      widget.post.postTitle != null && widget.post.postTitle!.trim().isNotEmpty;
+
   String _formatDate(String? dateString) {
     if (dateString == null) return '';
     try {
@@ -233,6 +237,22 @@ class _PostCardHomePageState extends State<PostCardHomePage> {
                     ),
                   ],
                 ),
+
+                // ========== 👇 ADDED: POST TITLE (Conditional) ==========
+                if (_hasTitle) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    widget.post.postTitle!,
+                    style: GoogleFonts.inter(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.grey[900],
+                      height: 1.3,
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
 
                 const SizedBox(height: 8),
 

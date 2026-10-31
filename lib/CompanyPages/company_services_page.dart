@@ -30,7 +30,7 @@ class CompanyServicesPage extends StatelessWidget {
       "icon": Icons.business_center,
       "color": Color(0xFF1565C0),
       "action": "my_companies",
-    },
+    }/*,
     {
       "title": "See All Companies",
       "subtitle": "Browse all registered companies",
@@ -51,7 +51,7 @@ class CompanyServicesPage extends StatelessWidget {
       "icon": Icons.people_outline,
       "color": Color(0xFFC62828),
       "action": "all_shareholders",
-    },
+    },*/
   ];
 
   // ============ Handle OnTap ============

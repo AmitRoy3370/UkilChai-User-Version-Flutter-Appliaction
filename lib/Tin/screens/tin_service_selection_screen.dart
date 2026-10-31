@@ -50,7 +50,7 @@ class TinServiceSelectionScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 16),
-              _card(
+              /*_card(
                 context,
                 icon: Icons.public,
                 color: const Color(0xFF6A1B9A),
@@ -60,7 +60,7 @@ class TinServiceSelectionScreen extends StatelessWidget {
                   context,
                   MaterialPageRoute(builder: (_) => const AllTinScreen()),
                 ),
-              ),
+              ),*/
             ],
           ),
         ),

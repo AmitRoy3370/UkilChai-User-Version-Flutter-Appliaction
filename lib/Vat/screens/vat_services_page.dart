@@ -25,14 +25,14 @@ class VatServicesPage extends StatelessWidget {
       'icon': Icons.folder_shared,
       'color': Color(0xFF00897B),
       'action': 'my_vat',
-    },
+    }/*,
     {
       'title': 'All VAT',
       'subtitle': 'Browse all registered VAT records',
       'icon': Icons.apartment,
       'color': Color(0xFF6A1B9A),
       'action': 'all_vat',
-    },
+    },*/
   ];
 
   // ============ Handle OnTap ============

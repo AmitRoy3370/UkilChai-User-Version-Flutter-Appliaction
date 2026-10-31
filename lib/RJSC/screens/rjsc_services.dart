@@ -24,14 +24,14 @@ class RjscServices extends StatelessWidget {
       "icon": Icons.folder_shared,
       "color": Color(0xFF1565C0),
       "action": "my_rjsc",
-    },
+    }/*,
     {
       "title": "All RJSC",
       "subtitle": "Browse all registered RJSC records",
       "icon": Icons.apartment,
       "color": Color(0xFF00897B),
       "action": "all_rjsc",
-    },
+    },*/
   ];
 
   // ============ Handle OnTap ============

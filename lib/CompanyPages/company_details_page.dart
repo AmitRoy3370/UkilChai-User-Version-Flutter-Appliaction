@@ -79,49 +79,51 @@ class _CompanyDetailsPageState extends State<CompanyDetailsPage> {
     await _loadCompanyDetails();
   }
 
-  Future<void> _loadCompanyDetails() async {
+Future<void> _loadCompanyDetails() async {
+  setState(() {
+    _isLoading = true;
+    _error = null;
+  });
+
+  try {
+    final token = await AuthService.getToken();
+    if (token == null || token.isEmpty) {
+      throw Exception('Please login to view company details');
+    }
+
+    final company = await _companyService.getCompanyById(widget.companyId);
+
+    final prefs = await SharedPreferences.getInstance();
+    final currentUserId = prefs.getString('userId');
+
+    final isCreator = currentUserId != null &&
+        currentUserId.isNotEmpty &&
+        company.creatorId == currentUserId;
+
     setState(() {
-      _isLoading = true;
-      _error = null;
+      _company = company;
+      _isLoading = false;
+      _isCreator = isCreator;
+      print('✅ Is Creator: $_isCreator');
+      print('✅ CreatorId: ${company.creatorId}');
+      print('✅ CurrentUserId: $currentUserId');
     });
 
-    try {
-      final token = await AuthService.getToken();
-      if (token == null || token.isEmpty) {
-        throw Exception('Please login to view company details');
-      }
-
-      final company = await _companyService.getCompanyById(widget.companyId);
-      
-      final prefs = await SharedPreferences.getInstance();
-      final currentUserId = prefs.getString('userId');
-      
-      setState(() {
-        _company = company;
-        _isLoading = false;
-        _isCreator = currentUserId != null && 
-                     currentUserId.isNotEmpty && 
-                     company.creatorId == currentUserId;
-        print('✅ Is Creator: $_isCreator');
-        print('✅ CreatorId: ${company.creatorId}');
-        print('✅ CurrentUserId: $currentUserId');
-      });
-      
+    // ✅ Only fetch restricted data for the owner
+    if (isCreator) {
       _loadContacts();
       _loadProcesses();
-      
-      if (_isCreator) {
-        _loadPayments();
-      } else {
-        print('⏭️ Skipping payments - user is not the creator');
-      }
-    } catch (e) {
-      setState(() {
-        _error = e.toString();
-        _isLoading = false;
-      });
+      _loadPayments();
+    } else {
+      print('⏭️ Skipping contacts/processes/payments - user is not the creator');
     }
+  } catch (e) {
+    setState(() {
+      _error = e.toString();
+      _isLoading = false;
+    });
   }
+}
 
   // ==================== LOAD CONTACTS ====================
   Future<void> _loadContacts() async {
@@ -718,16 +720,20 @@ class _CompanyDetailsPageState extends State<CompanyDetailsPage> {
     );
   }
 
-  Widget _buildContent() {
-    final company = _company!;
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildHeaderCard(company),
-          const SizedBox(height: 16),
-          _buildInfoCard(company),
+Widget _buildContent() {
+  final company = _company!;
+  return SingleChildScrollView(
+    padding: const EdgeInsets.all(16),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // ✅ Always visible: header + basic info
+        _buildHeaderCard(company),
+        const SizedBox(height: 16),
+        _buildInfoCard(company),
+
+        if (_isCreator) ...[
+          // ✅ Owner-only sections
           const SizedBox(height: 16),
           if (company.directorsName != null && company.directorsName!.isNotEmpty)
             _buildDirectorsSection(company),
@@ -747,11 +753,58 @@ class _CompanyDetailsPageState extends State<CompanyDetailsPage> {
           const SizedBox(height: 16),
           _buildRegistrationProcessSection(),
           const SizedBox(height: 16),
-          if (_isCreator) _buildPaymentSection(),
+          _buildPaymentSection(),
+        ] else ...[
+          const SizedBox(height: 24),
+          _buildRestrictedAccessNotice(),
+        ],
+      ],
+    ),
+  );
+}
+
+Widget _buildRestrictedAccessNotice() {
+  return Center(
+    child: Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Colors.grey.shade50,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.grey.shade200),
+      ),
+      child: Column(
+        children: [
+          Icon(
+            Icons.lock_outline,
+            size: 48,
+            color: Colors.grey.shade400,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Full details are restricted',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+              color: Colors.grey.shade700,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Only the company owner can view directors, shareholders, '
+            'capital, subscriptions, documents, contacts, registration '
+            'process, and payment information.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 13,
+              color: Colors.grey.shade600,
+            ),
+          ),
         ],
       ),
-    );
-  }
+    ),
+  );
+}
 
   // ==================== HEADER CARD ====================
   Widget _buildHeaderCard(CompanyResponse company) {
@@ -866,39 +919,37 @@ class _CompanyDetailsPageState extends State<CompanyDetailsPage> {
   }
 
   // ==================== INFO CARD ====================
-  Widget _buildInfoCard(CompanyResponse company) {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Company Information',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            const SizedBox(height: 12),
-            _buildInfoRow('ID', company.id ?? 'N/A'),
-            _buildInfoRow('Type', company.type ?? 'N/A'),
-            _buildInfoRow('Category', company.category ?? 'N/A'),
-            _buildInfoRow('Nature of Business', company.natureOfBusiness ?? 'N/A'),
+Widget _buildInfoCard(CompanyResponse company) {
+  return Card(
+    elevation: 2,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Company Information',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 12),
+          _buildInfoRow('ID', company.id ?? 'N/A'),
+          _buildInfoRow('Type', company.type ?? 'N/A'),
+          _buildInfoRow('Category', company.category ?? 'N/A'),
+          _buildInfoRow('Nature of Business', company.natureOfBusiness ?? 'N/A'),
+          // ✅ Owner-only rows
+          if (_isCreator) ...[
             if (company.officeRegistryId != null && company.officeRegistryId!.isNotEmpty)
               _buildInfoRow('Office Registry ID', company.officeRegistryId!),
-            _buildInfoRow('Authorized', company.authorized ?? 'N/A'),
             if (company.creatorName != null)
               _buildInfoRow('Created By', company.creatorName!),
           ],
-        ),
+          _buildInfoRow('Authorized', company.authorized ?? 'N/A'),
+        ],
       ),
-    );
-  }
+    ),
+  );
+}
 
   Widget _buildInfoRow(String label, String value) {
     return Padding(

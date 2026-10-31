@@ -54,7 +54,7 @@ class TradeLicenseServiceSelectionScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 16),
-              _card(
+              /*_card(
                 context,
                 icon: Icons.public,
                 color: const Color(0xFF6A1B9A),
@@ -67,7 +67,7 @@ class TradeLicenseServiceSelectionScreen extends StatelessWidget {
                     builder: (_) => const AllTradeLicenseScreen(),
                   ),
                 ),
-              ),
+              ),*/
             ],
           ),
         ),
