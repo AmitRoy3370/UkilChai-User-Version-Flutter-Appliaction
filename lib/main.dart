@@ -39,6 +39,9 @@ import 'PageTransition.dart';
 import 'splash_screen.dart';
 import 'welcome_popup.dart';
 
+// ✅ Import for Group Chat
+import 'GroupChat/GroupChatListScreen.dart';
+
 // Global key to access MyHomePage state from anywhere
 final GlobalKey<_MyHomePageState> homePageKey = GlobalKey<_MyHomePageState>();
 
@@ -614,6 +617,21 @@ class _MyHomePageState extends State<MyHomePage> {
                       title: "Chat",
                       index: 3,
                     ),
+                    
+                    // ✅ AI Chat Button
+                    _buildModernDrawerItem(
+                      icon: Icons.smart_toy, 
+                      title: "AI Chat",
+                      index: 15,
+                    ),
+
+                    // ✅ NEW: Group Chat List Button added here
+                    _buildModernDrawerItem(
+                      icon: Icons.group, 
+                      title: "Group Chats",
+                      index: 16,
+                    ),
+
                     const Divider(
                         color: Colors.white38, height: 20, thickness: 1),
 
@@ -781,7 +799,9 @@ class _MyHomePageState extends State<MyHomePage> {
         index == 11 ||
         index == 12 ||
         index == 13 ||
-        index == 14);
+        index == 14 ||
+        index == 15 ||
+        index == 16); // Added 16 (Group Chat) here so it doesn't highlight incorrectly
     final isSelected = isSpecialPage ? false : (_selectedIndex == index);
 
     return AnimatedContainer(
@@ -848,6 +868,48 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   void _onItemTapped(int newIndex) async {
+    // ✅ Handle Group Chat (index 16)
+    if (newIndex == 16) {
+      Navigator.pop(context);
+      
+      final token = await AuthService.getToken();
+      if (token == null) {
+        if (!mounted) return;
+        final result = await Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const LogIn()),
+        );
+        if (result == true && mounted) {
+          await Future.delayed(const Duration(milliseconds: 300));
+          await refreshUserData();
+          setState(() {});
+        }
+        return;
+      }
+
+      if (!mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => const GroupChatListScreen(),
+        ),
+      );
+      return;
+    }
+
+    // ✅ Handle AI Chat (index 15)
+    if (newIndex == 15) {
+      Navigator.pop(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text("AI Chat is coming soon!"),
+          backgroundColor: Colors.blue,
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+
     // ✅ Handle About Ukil (index 11)
     if (newIndex == 11) {
       Navigator.pop(context);
