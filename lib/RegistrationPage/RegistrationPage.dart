@@ -4,10 +4,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:latlong2/latlong.dart' as lat_lng;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:advocatechai/Utils/BaseURL.dart' as baseURL;
@@ -25,7 +23,6 @@ class RegistrationPage extends StatefulWidget {
 }
 
 class _RegistrationPageState extends State<RegistrationPage> {
-  final TextEditingController searchController = TextEditingController();
   final TextEditingController nameController = TextEditingController();
   final TextEditingController fullNameController = TextEditingController();
   final TextEditingController passwordController = TextEditingController();
@@ -44,21 +41,18 @@ class _RegistrationPageState extends State<RegistrationPage> {
   bool _isGoogleSignInLoading = false;
   bool _showSuccessMessage = false;
 
-  lat_lng.LatLng? _devicePosition;
-  lat_lng.LatLng? _selectedPosition;
-  String? _selectedPlaceName;
-  List<Marker> _markers = [];
-  bool showForm = false;
   File? pickedImage;
   Uint8List? webImageBytes;
   double lattitude = 0.0;
   double longititude = 0.0;
 
-  final MapController mapController = MapController();
   final UserGenderService _userGenderService = UserGenderService();
   late GoogleSignIn _googleSignIn;
 
-  Stream<Position>? _positionStream;
+  // Photon location search state
+  List<Map<String, dynamic>> _locationSuggestions = [];
+  bool _isSearchingLocation = false;
+  bool _showLocationSuggestions = false;
 
   static const String _webClientId =
       '556137802637-se4ttcor4s9hnqsmacaeo4f96uvl8955.apps.googleusercontent.com';
@@ -70,40 +64,26 @@ class _RegistrationPageState extends State<RegistrationPage> {
       MediaQuery.of(context).size.width < 1024;
   bool get _isDesktop => MediaQuery.of(context).size.width >= 1024;
 
-  /// Form height based on device & screen size
-  double get _formHeight {
-    final screenHeight = MediaQuery.of(context).size.height;
-    if (_isDesktop) return screenHeight * 0.85;
-    if (_isTablet) return screenHeight * 0.80;
-    // Mobile: tight fit for smaller screens
-    if (screenHeight < 700) return screenHeight * 0.95;
-    return screenHeight * 0.90;
+  double get _maxContentWidth {
+    if (_isDesktop) return 600;
+    if (_isTablet) return 700;
+    return double.infinity;
   }
 
-  /// Horizontal padding
   double get _horizontalPadding {
     if (_isDesktop) return 24;
     if (_isTablet) return 20;
-    return 14;
-  }
-
-  /// Max content width (desktop এ center এ থাকবে)
-  double get _maxContentWidth {
-    if (_isDesktop) return 500;
-    if (_isTablet) return 600;
-    return double.infinity;
+    return 16;
   }
 
   @override
   void initState() {
     super.initState();
     _initializeGoogleSignIn();
-    _startLocationUpdates();
   }
 
   @override
   void dispose() {
-    searchController.dispose();
     nameController.dispose();
     fullNameController.dispose();
     passwordController.dispose();
@@ -128,140 +108,24 @@ class _RegistrationPageState extends State<RegistrationPage> {
     }
   }
 
-  void _startLocationUpdates() async {
-    bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-    if (!serviceEnabled) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Please enable location service")),
-        );
-      }
+  // ============ PHOTON LOCATION SEARCH ============
+  Future<void> _searchLocations(String query) async {
+    if (query.trim().isEmpty) {
+      setState(() {
+        _locationSuggestions = [];
+        _showLocationSuggestions = false;
+      });
       return;
     }
-
-    LocationPermission permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-      if (permission == LocationPermission.denied) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("Location permission denied")),
-          );
-        }
-        return;
-      }
-    }
-
-    if (permission == LocationPermission.deniedForever) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Location permission denied forever")),
-        );
-      }
-      return;
-    }
-
-    Position position = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 50,
-      ),
-    );
-    _updateDevicePosition(position);
-
-    _positionStream = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 5,
-      ),
-    );
-
-    _positionStream!.listen((Position position) {
-      _updateDevicePosition(position);
-    });
-  }
-
-  Future<void> _updateDevicePosition(Position position) async {
-    lat_lng.LatLng newPos = lat_lng.LatLng(
-      position.latitude,
-      position.longitude,
-    );
-    String placeName = await getAddressFromLatLng(
-      position.latitude,
-      position.longitude,
-    );
-
-    if (!mounted) return;
 
     setState(() {
-      _devicePosition = newPos;
-      if (_selectedPosition == null) {
-        _selectedPosition = newPos;
-        _selectedPlaceName = placeName;
-        lattitude = position.latitude;
-        longititude = position.longitude;
-        locationTextController.text = placeName;
-      }
-      _updateMarkers();
+      _isSearchingLocation = true;
+      _showLocationSuggestions = true;
     });
-
-    if (_selectedPosition == newPos) {
-      mapController.move(newPos, 15.0);
-    }
-  }
-
-  void _updateMarkers() {
-    _markers = [];
-    if (_devicePosition != null) {
-      _markers.add(
-        Marker(
-          width: 80,
-          height: 80,
-          point: _devicePosition!,
-          child: const Icon(Icons.my_location, color: Colors.red, size: 40),
-        ),
-      );
-    }
-    if (_selectedPosition != null && _selectedPosition != _devicePosition) {
-      _markers.add(
-        Marker(
-          width: 80,
-          height: 80,
-          point: _selectedPosition!,
-          child: const Icon(Icons.location_on, color: Colors.blue, size: 40),
-        ),
-      );
-    }
-  }
-
-  Future<String> getAddressFromLatLng(double lat, double lng) async {
-    try {
-      final url = Uri.parse(
-        'https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lng&format=json',
-      );
-      final response = await http.get(
-        url,
-        headers: {'User-Agent': 'AdvocateChaiApp/1.0'},
-      );
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        return data['display_name'] ?? 'Unknown location';
-      }
-    } catch (e) {
-      if (kDebugMode) print('Geocoding error: $e');
-    }
-    return 'Lat: $lat, Lng: $lng';
-  }
-
-  Future<void> searchPlace() async {
-    String query = searchController.text.trim();
-    if (query.isEmpty) return;
-
-    lat_lng.LatLng? pos;
 
     try {
       final uri = Uri.parse(
-        'https://nominatim.openstreetmap.org/search?q=$query&format=json&limit=1',
+        'https://photon.komoot.io/api/?q=${Uri.encodeComponent(query)}&limit=50',
       );
       final response = await http.get(
         uri,
@@ -270,35 +134,78 @@ class _RegistrationPageState extends State<RegistrationPage> {
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
-        if (data.isNotEmpty) {
-          double lat = double.parse(data[0]['lat']);
-          double lng = double.parse(data[0]['lon']);
-          lattitude = lat;
-          longititude = lng;
-          pos = lat_lng.LatLng(lat, lng);
-          String name = data[0]['display_name'];
+        final features = data['features'] as List<dynamic>? ?? [];
+
+        if (!mounted) return;
+
+        setState(() {
+          _locationSuggestions = features.map((feature) {
+            final properties = feature['properties'] as Map<String, dynamic>?;
+            final geometry = feature['geometry'] as Map<String, dynamic>?;
+            final coordinates = geometry?['coordinates'] as List<dynamic>?;
+
+            final name = properties?['name'] ?? '';
+            final street = properties?['street'] ?? '';
+            final city = properties?['city'] ?? '';
+            final state = properties?['state'] ?? '';
+            final country = properties?['country'] ?? '';
+
+            // Build a display label
+            final parts = <String>[];
+            if (name.isNotEmpty) parts.add(name);
+            if (street.isNotEmpty && street != name) parts.add(street);
+            if (city.isNotEmpty && city != name) parts.add(city);
+            if (state.isNotEmpty && state != city) parts.add(state);
+            if (country.isNotEmpty) parts.add(country);
+
+            final displayName = parts.join(', ');
+
+            return {
+              'displayName': displayName.isEmpty ? 'Unknown' : displayName,
+              'lat': coordinates != null && coordinates.length > 1
+                  ? (coordinates[1] as num).toDouble()
+                  : 0.0,
+              'lng': coordinates != null && coordinates.length > 0
+                  ? (coordinates[0] as num).toDouble()
+                  : 0.0,
+            };
+          }).toList();
+        });
+      } else {
+        if (mounted) {
           setState(() {
-            _selectedPosition = pos;
-            _selectedPlaceName = name;
-            locationTextController.text = _selectedPlaceName!;
-            _updateMarkers();
+            _locationSuggestions = [];
           });
-          mapController.move(pos, 15.0);
         }
       }
     } catch (e) {
-      if (kDebugMode) print('Search error: $e');
-    }
-
-    if (pos == null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("No results found")),
-      );
+      if (kDebugMode) print('Photon search error: $e');
+      if (mounted) {
+        setState(() {
+          _locationSuggestions = [];
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSearchingLocation = false;
+        });
+      }
     }
   }
 
+  void _selectLocation(Map<String, dynamic> place) {
+    setState(() {
+      locationTextController.text = place['displayName'] as String;
+      lattitude = place['lat'] as double;
+      longititude = place['lng'] as double;
+      _showLocationSuggestions = false;
+      _locationSuggestions = [];
+    });
+    FocusScope.of(context).unfocus();
+  }
+
   Future<void> pickImage() async {
-    // Bottom sheet with gallery/camera option (better UX than single gallery pick)
     showModalBottomSheet(
       context: context,
       shape: const RoundedRectangleBorder(
@@ -524,7 +431,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
       await prefs.setString("userName", userName);
       await prefs.setString("fullName", fullName);
 
-      // ADD CONTACT INFO
       String contactInfoUri =
           "${baseURL.Urls().baseURL}user/contact-info/add?userId=$userId";
       final url = Uri.parse(contactInfoUri);
@@ -549,7 +455,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
         }
       }
 
-      // ADD LOCATION
       if (locationTextController.text.isNotEmpty) {
         final String locationUrl =
             "${baseURL.Urls().baseURL}userLocation/add";
@@ -675,7 +580,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
                   : null,
             }),
           );
-          // Optional: handle response
           if (responseForContactInfo.statusCode == 200 ||
               responseForContactInfo.statusCode == 201) {
             print('✅ Contact info added');
@@ -706,7 +610,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
         _showSnack("Registration Successful", Colors.green);
 
         setState(() {
-          showForm = false;
           _selectedGender = null;
         });
 
@@ -741,7 +644,7 @@ class _RegistrationPageState extends State<RegistrationPage> {
     );
   }
 
-  // ============ GOOGLE PASSWORD DIALOG (Scrollable + Responsive) ============
+  // ============ GOOGLE PASSWORD DIALOG ============
   void _showGooglePasswordDialog() {
     showDialog(
       context: context,
@@ -765,7 +668,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Title
                     Row(
                       children: [
                         Container(
@@ -811,7 +713,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
                       style: TextStyle(fontSize: 14),
                     ),
                     const SizedBox(height: 16),
-                    // Password Field
                     TextField(
                       controller: googlePasswordController,
                       obscureText: !_showGooglePassword,
@@ -839,7 +740,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
                       ),
                     ),
                     const SizedBox(height: 12),
-                    // Confirm Password Field
                     TextField(
                       controller: confirmGooglePasswordController,
                       obscureText: !_showConfirmGooglePassword,
@@ -867,7 +767,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
                       ),
                     ),
                     const SizedBox(height: 20),
-                    // Buttons - stacked on mobile, row on larger
                     if (_isMobile)
                       Column(
                         children: [
@@ -933,108 +832,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
   }
 
   // ============ UI COMPONENTS ============
-
-  Widget _buildOpenFormButton() {
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 360),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // Regular Registration Button
-          GestureDetector(
-            onTap: () => setState(() => showForm = true),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              curve: Curves.easeInOut,
-              transform: Matrix4.identity()..scale(showForm ? 0.0 : 1.0),
-              child: Container(
-                padding: EdgeInsets.symmetric(
-                  horizontal: _isMobile ? 18 : 20,
-                  vertical: _isMobile ? 12 : 14,
-                ),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Colors.blue, Colors.blueAccent],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(40),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.blue.withOpacity(0.4),
-                      blurRadius: 15,
-                      offset: const Offset(0, 5),
-                      spreadRadius: 2,
-                    ),
-                  ],
-                  border: Border.all(
-                    color: Colors.white.withOpacity(0.5),
-                    width: 1,
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TweenAnimationBuilder(
-                      tween: Tween<double>(begin: 0, end: 1),
-                      duration: const Duration(milliseconds: 1000),
-                      builder: (context, value, child) {
-                        return Transform.scale(
-                          scale: 1 + (value * 0.1),
-                          child: Container(
-                            padding: EdgeInsets.all(_isMobile ? 6 : 8),
-                            decoration: const BoxDecoration(
-                              color: Colors.white,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(
-                              Icons.app_registration,
-                              color: Colors.blue,
-                              size: _isMobile ? 18 : 20,
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                    SizedBox(width: _isMobile ? 8 : 12),
-                    Text(
-                      'New Registration',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                        fontSize: _isMobile ? 14 : 16,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.2),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.arrow_forward,
-                        color: Colors.white,
-                        size: _isMobile ? 14 : 16,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          // Google Sign-In Button
-          AnimatedContainer(
-            duration: const Duration(milliseconds: 300),
-            curve: Curves.easeInOut,
-            transform: Matrix4.identity()..scale(showForm ? 0.0 : 1.0),
-            child: _buildGoogleSignInButton(),
-          ),
-        ],
-      ),
-    );
-  }
 
   Widget _buildGoogleSignInButton() {
     return GestureDetector(
@@ -1115,214 +912,146 @@ class _RegistrationPageState extends State<RegistrationPage> {
     );
   }
 
-  Widget _buildAnimatedForm() {
-    return AnimatedPositioned(
-      duration: const Duration(milliseconds: 400),
-      curve: Curves.easeInOutCubic,
-      bottom: showForm ? 0 : -MediaQuery.of(context).size.height,
-      left: 0,
-      right: 0,
-      height: _formHeight,
-      child: IgnorePointer(
-        ignoring: !showForm,
-        child: TweenAnimationBuilder(
-          tween: Tween<double>(begin: 0, end: showForm ? 1 : 0),
-          duration: const Duration(milliseconds: 500),
-          curve: Curves.easeOutCubic,
-          builder: (context, value, child) {
-            return Transform.translate(
-              offset: Offset(0, (1 - value) * 100),
-              child: Opacity(
-                opacity: value,
-                child: child,
+  // ============ LOCATION SEARCH FIELD WITH AUTOCOMPLETE ============
+  Widget _buildLocationField() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          decoration: BoxDecoration(
+            color: Colors.grey[50],
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.grey[200]!),
+          ),
+          child: TextField(
+            controller: locationTextController,
+            style: TextStyle(fontSize: _isMobile ? 14 : 16),
+            decoration: InputDecoration(
+              labelText: "Location",
+              labelStyle: TextStyle(
+                color: Colors.blue,
+                fontSize: _isMobile ? 13 : 14,
               ),
-            );
-          },
-          child: Center(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: _maxContentWidth),
-              child: Container(
-                decoration: const BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.only(
-                    topLeft: Radius.circular(30),
-                    topRight: Radius.circular(30),
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black26,
-                      blurRadius: 20,
-                      offset: Offset(0, -5),
-                    ),
-                  ],
-                ),
-                child: Column(
-                  children: [
-                    // Drag handle
-                    GestureDetector(
-                      onVerticalDragUpdate: (details) {
-                        if (details.delta.dy > 10) {
-                          setState(() => showForm = false);
-                        }
-                      },
-                      child: Container(
-                        margin: const EdgeInsets.only(top: 12),
-                        width: 40,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: Colors.grey[300],
-                          borderRadius: BorderRadius.circular(2),
+              hintText: "Search your location...",
+              hintStyle: TextStyle(color: Colors.grey[400], fontSize: 13),
+              prefixIcon: Icon(Icons.location_on_outlined,
+                  color: Colors.blue, size: _isMobile ? 20 : 24),
+              suffixIcon: _isSearchingLocation
+                  ? const Padding(
+                      padding: EdgeInsets.all(14.0),
+                      child: SizedBox(
+                        height: 18,
+                        width: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.blue,
                         ),
                       ),
-                    ),
-                    // Header
-                    _buildFormHeader(),
-                    // Content
-                    Expanded(
-                      child: SingleChildScrollView(
-                        physics: const BouncingScrollPhysics(),
-                        padding: EdgeInsets.only(
-                          bottom:
-                              MediaQuery.of(context).viewInsets.bottom + 20,
-                          left: _horizontalPadding,
-                          right: _horizontalPadding,
-                          top: 16,
-                        ),
-                        child: Column(
-                          children: [
-                            _buildFormField(
-                              controller: fullNameController,
-                              label: "Full Name",
-                              icon: Icons.person_outline,
-                              hint: "Write your full name",
-                            ),
-                            const SizedBox(height: 14),
-                            _buildFormField(
-                              controller: nameController,
-                              label: "User Name",
-                              icon: Icons.person_outline,
-                              hint: "Write your user name (unique)",
-                            ),
-                            const SizedBox(height: 14),
-                            _buildFormField(
-                              controller: emailController,
-                              label: "Email",
-                              icon: Icons.email_outlined,
-                              hint: "Your mail address",
-                              keyboardType: TextInputType.emailAddress,
-                            ),
-                            const SizedBox(height: 14),
-                            _buildFormField(
-                              controller: phoneController,
-                              label: "Mobile Number",
-                              icon: Icons.phone_outlined,
-                              hint: "01XXXXXXXXX",
-                              keyboardType: TextInputType.phone,
-                            ),
-                            const SizedBox(height: 14),
-                            _buildPasswordField(),
-                            const SizedBox(height: 14),
-                            _buildGenderSelector(),
-                            const SizedBox(height: 14),
-                            _buildFormField(
-                              controller: locationTextController,
-                              label: "Location",
-                              icon: Icons.location_on_outlined,
-                              hint: "Select from the map",
-                              readOnly: true,
-                            ),
-                            const SizedBox(height: 18),
-                            _buildImagePicker(),
-                            const SizedBox(height: 24),
-                            _buildSubmitButton(),
-                            const SizedBox(height: 20),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                    )
+                  : locationTextController.text.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear,
+                              color: Colors.grey, size: 20),
+                          onPressed: () {
+                            locationTextController.clear();
+                            setState(() {
+                              _locationSuggestions = [];
+                              _showLocationSuggestions = false;
+                              lattitude = 0.0;
+                              longititude = 0.0;
+                            });
+                          },
+                        )
+                      : null,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide.none,
+              ),
+              filled: true,
+              fillColor: Colors.transparent,
+              contentPadding: EdgeInsets.symmetric(
+                horizontal: _isMobile ? 14 : 20,
+                vertical: _isMobile ? 14 : 16,
               ),
             ),
+            onChanged: (value) {
+              // Debounce-ish: search when user types
+              if (value.trim().length >= 2) {
+                _searchLocations(value);
+              } else if (value.trim().isEmpty) {
+                setState(() {
+                  _locationSuggestions = [];
+                  _showLocationSuggestions = false;
+                });
+              }
+            },
+            onTap: () {
+              if (_locationSuggestions.isNotEmpty) {
+                setState(() => _showLocationSuggestions = true);
+              }
+            },
           ),
         ),
-      ),
-    );
-  }
-
-  // ============ FORM HEADER (Responsive) ============
-  Widget _buildFormHeader() {
-    return Container(
-      padding: EdgeInsets.all(_isMobile ? 14 : 20),
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          colors: [Colors.blue, Colors.blueAccent],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.only(
-          topLeft: Radius.circular(30),
-          topRight: Radius.circular(30),
-        ),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Expanded(
-            child: Row(
-              children: [
-                Container(
-                  padding: EdgeInsets.all(_isMobile ? 8 : 10),
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    Icons.person_add_alt_1,
-                    color: Colors.blue,
-                    size: _isMobile ? 20 : 24,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Registration Form',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: _isMobile ? 16 : 20,
-                          fontWeight: FontWeight.bold,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      Text(
-                        'Fill with your data',
-                        style: TextStyle(
-                          color: Colors.white70,
-                          fontSize: _isMobile ? 11 : 12,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
-                  ),
+        // Suggestions List
+        if (_showLocationSuggestions && _locationSuggestions.isNotEmpty)
+          Container(
+            margin: const EdgeInsets.only(top: 6),
+            constraints: const BoxConstraints(maxHeight: 250),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.grey[300]!),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.grey.withOpacity(0.2),
+                  blurRadius: 8,
+                  offset: const Offset(0, 3),
                 ),
               ],
             ),
+            child: ListView.separated(
+              shrinkWrap: true,
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              itemCount: _locationSuggestions.length,
+              separatorBuilder: (_, __) => Divider(
+                height: 1,
+                color: Colors.grey[200],
+              ),
+              itemBuilder: (context, index) {
+                final place = _locationSuggestions[index];
+                return InkWell(
+                  onTap: () => _selectLocation(place),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 12),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.location_on,
+                            color: Colors.blue, size: 20),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            place['displayName'] as String,
+                            style: TextStyle(
+                              fontSize: _isMobile ? 13 : 14,
+                              color: Colors.black87,
+                            ),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
           ),
-          IconButton(
-            icon: const Icon(Icons.close, color: Colors.white),
-            onPressed: () => setState(() => showForm = false),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(),
-          ),
-        ],
-      ),
+      ],
     );
   }
 
-  // ============ GENDER SELECTOR (Responsive Column layout) ============
+  // ============ GENDER SELECTOR ============
   Widget _buildGenderSelector() {
     return Container(
       decoration: BoxDecoration(
@@ -1427,7 +1156,7 @@ class _RegistrationPageState extends State<RegistrationPage> {
     }
   }
 
-  // ============ FORM FIELD (Responsive) ============
+  // ============ FORM FIELD ============
   Widget _buildFormField({
     required TextEditingController controller,
     required String label,
@@ -1646,145 +1375,151 @@ class _RegistrationPageState extends State<RegistrationPage> {
       resizeToAvoidBottomInset: true,
       appBar: AppBar(
         title: Text(
-          "Registration with Map",
+          "Registration",
           style: TextStyle(fontSize: _isMobile ? 16 : 20),
         ),
         backgroundColor: Colors.blue,
         elevation: 0,
       ),
-      body: Stack(
-        children: [
-          // Map
-          LayoutBuilder(
-            builder: (context, constraints) {
-              return SizedBox(
-                width: constraints.maxWidth,
-                height: constraints.maxHeight,
-                child: FlutterMap(
-                  mapController: mapController,
-                  options: MapOptions(
-                    initialCenter: lat_lng.LatLng(23.8103, 90.4125),
-                    initialZoom: 13.0,
-                    minZoom: 3.0,
-                    maxZoom: 18.0,
-                    interactionOptions: const InteractionOptions(
-                      flags: InteractiveFlag.all,
+      body: SingleChildScrollView(
+        padding: EdgeInsets.symmetric(
+          horizontal: _horizontalPadding,
+          vertical: 16,
+        ),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: _maxContentWidth),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Header card
+                Container(
+                  padding: EdgeInsets.all(_isMobile ? 16 : 24),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Colors.blue, Colors.blueAccent],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
                     ),
+                    borderRadius: BorderRadius.circular(20),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.blue.withOpacity(0.3),
+                        blurRadius: 12,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
                   ),
-                  children: [
-                    TileLayer(
-                      urlTemplate:
-                          'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      subdomains: const ['a', 'b', 'c'],
-                      userAgentPackageName: 'com.advocatechai.app',
-                    ),
-                    MarkerLayer(markers: _markers),
-                  ],
-                ),
-              );
-            },
-          ),
-
-          // Gradient Overlay
-          IgnorePointer(
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.transparent,
-                    Colors.black.withOpacity(0.3),
-                    Colors.black.withOpacity(0.6),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // Search Bar (Responsive)
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 10,
-            left: _isMobile ? 12 : 16,
-            right: _isMobile ? 12 : 16,
-            child: Card(
-              elevation: 8,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(30),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Row(
-                  children: [
-                    const Icon(Icons.search, color: Colors.blue, size: 20),
-                    Expanded(
-                      child: TextField(
-                        controller: searchController,
-                        style: TextStyle(fontSize: _isMobile ? 14 : 16),
-                        decoration: const InputDecoration(
-                          hintText: "Search location...",
-                          border: InputBorder.none,
-                          contentPadding: EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 14),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: EdgeInsets.all(_isMobile ? 10 : 14),
+                        decoration: const BoxDecoration(
+                          color: Colors.white,
+                          shape: BoxShape.circle,
                         ),
-                        onSubmitted: (value) => searchPlace(),
+                        child: Icon(
+                          Icons.person_add_alt_1,
+                          color: Colors.blue,
+                          size: _isMobile ? 22 : 28,
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Registration Form',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: _isMobile ? 18 : 22,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            Text(
+                              'Fill with your data',
+                              style: TextStyle(
+                                color: Colors.white70,
+                                fontSize: _isMobile ? 12 : 14,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
+
+                // Google Sign-In button
+                Center(child: _buildGoogleSignInButton()),
+                const SizedBox(height: 20),
+
+                // Divider with "OR"
+                Row(
+                  children: [
+                    Expanded(child: Divider(color: Colors.grey[300])),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text(
+                        'OR',
+                        style: TextStyle(
+                          color: Colors.grey[500],
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
-                    Container(
-                      margin: const EdgeInsets.all(4),
-                      decoration: BoxDecoration(
-                        color: Colors.blue,
-                        borderRadius: BorderRadius.circular(30),
-                      ),
-                      child: IconButton(
-                        icon: const Icon(Icons.search, color: Colors.white),
-                        onPressed: searchPlace,
-                        iconSize: 18,
-                        padding: const EdgeInsets.all(8),
-                        constraints: const BoxConstraints(),
-                      ),
-                    ),
+                    Expanded(child: Divider(color: Colors.grey[300])),
                   ],
                 ),
-              ),
+                const SizedBox(height: 20),
+
+                // Form fields
+                _buildFormField(
+                  controller: fullNameController,
+                  label: "Full Name",
+                  icon: Icons.person_outline,
+                  hint: "Write your full name",
+                ),
+                const SizedBox(height: 14),
+                _buildFormField(
+                  controller: nameController,
+                  label: "User Name",
+                  icon: Icons.person_outline,
+                  hint: "Write your user name (unique)",
+                ),
+                const SizedBox(height: 14),
+                _buildFormField(
+                  controller: emailController,
+                  label: "Email",
+                  icon: Icons.email_outlined,
+                  hint: "Your mail address",
+                  keyboardType: TextInputType.emailAddress,
+                ),
+                const SizedBox(height: 14),
+                _buildFormField(
+                  controller: phoneController,
+                  label: "Mobile Number",
+                  icon: Icons.phone_outlined,
+                  hint: "01XXXXXXXXX",
+                  keyboardType: TextInputType.phone,
+                ),
+                const SizedBox(height: 14),
+                _buildPasswordField(),
+                const SizedBox(height: 14),
+                _buildGenderSelector(),
+                const SizedBox(height: 14),
+                _buildLocationField(),
+                const SizedBox(height: 18),
+                _buildImagePicker(),
+                const SizedBox(height: 24),
+                _buildSubmitButton(),
+                const SizedBox(height: 30),
+              ],
             ),
           ),
-
-          // My Location Button
-          Positioned(
-            bottom: 20,
-            right: _isMobile ? 12 : 16,
-            child: FloatingActionButton(
-              mini: true,
-              backgroundColor: Colors.white,
-              onPressed: () {
-                if (_devicePosition != null) {
-                  setState(() {
-                    _selectedPosition = _devicePosition;
-                    locationTextController.text = _selectedPlaceName ?? '';
-                    _updateMarkers();
-                  });
-                  mapController.move(_devicePosition!, 15.0);
-                }
-              },
-              child: const Icon(Icons.my_location, color: Colors.blue),
-            ),
-          ),
-
-          // Open Form Button
-          if (!showForm)
-            Positioned(
-              bottom: 20,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: _buildOpenFormButton(),
-              ),
-            ),
-
-          // Animated Form
-          _buildAnimatedForm(),
-        ],
+        ),
       ),
     );
   }
