@@ -6,13 +6,18 @@ import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import './CenterAdminChatListScreen.dart';
+import './district_selection_page.dart';        // <-- NEW
 import '../GroupChat/GroupChatModels.dart';
 import '../GroupChat/GroupChatServices.dart';
-import '../GroupChat/GroupChatScreen.dart'; // গ্রুপ চ্যাট স্ক্রিন ইম্পোর্ট
+import '../GroupChat/GroupChatScreen.dart';
 
 class FreeConsultantPage extends StatefulWidget {
   final String? currentUserId, currentUserName;
-  const FreeConsultantPage({super.key, required this.currentUserId, required this.currentUserName});
+  const FreeConsultantPage({
+    super.key,
+    required this.currentUserId,
+    required this.currentUserName,
+  });
 
   @override
   State<FreeConsultantPage> createState() => _FreeConsultantPageState();
@@ -21,15 +26,13 @@ class FreeConsultantPage extends StatefulWidget {
 class _FreeConsultantPageState extends State<FreeConsultantPage> {
   bool _isProcessing = false;
   final GroupChatServices _groupServices = GroupChatServices();
-  
-  // গ্রুপ আইডি সংরক্ষণের জন্য
+
   String? _groupChatId;
   String? _groupChatName;
 
   @override
   void initState() {
     super.initState();
-    // পেজ লোড হওয়ার সাথে সাথে গ্রুপ চেক করুন
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkAndCreateGroup();
     });
@@ -37,12 +40,11 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
 
   // ==================== গ্রুপ ম্যানেজমেন্ট ফাংশন ====================
 
-  /// ১. সেন্টার অ্যাডমিনদের লিস্ট পাওয়া
   Future<List<String>> _getAllCenterAdminIds() async {
     try {
       SharedPreferences prefs = await SharedPreferences.getInstance();
       String? token = prefs.getString('jwt_token');
-      
+
       if (token == null) throw Exception('No authentication token');
 
       final response = await http.get(
@@ -56,14 +58,14 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
       if (response.statusCode == 200) {
         List<dynamic> data = jsonDecode(response.body);
         List<String> adminIds = [];
-        
+
         for (var admin in data) {
           String userId = admin['userId'] ?? '';
           if (userId.isNotEmpty && userId != widget.currentUserId) {
             adminIds.add(userId);
           }
         }
-        
+
         return adminIds;
       } else {
         throw Exception('Failed to load center admins');
@@ -74,20 +76,19 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// ২. "Ukil Chai" নামে গ্রুপ খোঁজা
   Future<GroupModel?> _findExistingGroup() async {
     try {
       List<GroupModel> groups = await _groupServices.getUserGroups(
         widget.currentUserId!,
       );
-      
-      // "Ukil Chai" নামে গ্রুপ খোঁজা (case-insensitive)
+
       for (var group in groups) {
-        if (widget.currentUserId! == group.createdBy && group.groupName == widget.currentUserName) {
+        if (widget.currentUserId! == group.createdBy &&
+            group.groupName == widget.currentUserName) {
           return group;
         }
       }
-      
+
       return null;
     } catch (e) {
       print('Error finding group: $e');
@@ -95,21 +96,21 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// ২.১. ইউজারের সব গ্রুপ পাওয়া যেখানে তিনি অ্যাডমিন
   Future<List<GroupModel>> _getAdminGroups() async {
     try {
       List<GroupModel> allGroups = await _groupServices.getUserGroups(
         widget.currentUserId!,
       );
-      
-      // শুধু সেই গ্রুপগুলো যেখানে ইউজার ক্রিয়েটর (অ্যাডমিন)
+
       List<GroupModel> adminGroups = [];
       for (var group in allGroups) {
-        if (group.createdBy == widget.currentUserId! && group.groupName == widget.currentUserName!) {
+        if (group.createdBy == widget.currentUserId! &&
+            group.groupName == widget.currentUserName!) {
           adminGroups.add(group);
         }
       }
-      _showSnackBar('No admin group found. Creating one... $adminGroups', Colors.blue);
+      _showSnackBar(
+          'No admin group found. Creating one... $adminGroups', Colors.blue);
       return adminGroups;
     } catch (e) {
       print('Error getting admin groups: $e');
@@ -117,30 +118,27 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// ২.২. প্রথম অ্যাডমিন গ্রুপে নেভিগেট করা
   Future<void> _navigateToFirstAdminGroup() async {
     try {
       List<GroupModel> adminGroups = await _getAdminGroups();
-      
-      _showSnackBar('No admin group found. Creating one... $adminGroups', Colors.blue);
+
+      _showSnackBar(
+          'No admin group found. Creating one... $adminGroups', Colors.blue);
 
       if (adminGroups.isEmpty) {
-        // যদি কোনো অ্যাডমিন গ্রুপ না থাকে, তাহলে প্রথমে গ্রুপ তৈরি করুন
         _showSnackBar('No admin group found. Creating one...', Colors.blue);
         await _checkAndCreateGroup();
-        
-        // আবার চেক করুন
+
         adminGroups = await _getAdminGroups();
-        
+
         if (adminGroups.isEmpty) {
           _showSnackBar('Failed to create admin group', Colors.red);
           return;
         }
       }
-      
-      // প্রথম অ্যাডমিন গ্রুপে নেভিগেট করুন
+
       GroupModel firstGroup = adminGroups.first;
-      
+
       if (mounted) {
         Navigator.push(
           context,
@@ -150,7 +148,7 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
               groupName: firstGroup.groupName,
               currentUserId: widget.currentUserId!,
               currentUserName: widget.currentUserName!,
-              isAdmin: true, // যেহেতু অ্যাডমিন গ্রুপ, তাই true
+              isAdmin: true,
             ),
           ),
         );
@@ -161,21 +159,17 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// ৩. নতুন গ্রুপ তৈরি করা
   Future<GroupModel?> _createNewGroup(List<String> adminIds) async {
     try {
-      // সব সেন্টার অ্যাডমিন + বর্তমান ইউজার
       List<String> members = [widget.currentUserId!, ...adminIds];
-      
-      // ডুপ্লিকেট রিমুভ
       members = members.toSet().toList();
-      
+
       final group = await _groupServices.createGroup(
-        groupName: widget.currentUserName!, // গ্রুপের নাম ঠিক করা হয়েছে
+        groupName: widget.currentUserName!,
         members: members,
         creatorId: widget.currentUserId!,
       );
-      
+
       return group;
     } catch (e) {
       print('Error creating group: $e');
@@ -183,16 +177,16 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// ৪. গ্রুপে নতুন মেম্বার যোগ করা
   Future<bool> _addMemberToGroup(String groupId, String memberId) async {
     try {
       SharedPreferences prefs = await SharedPreferences.getInstance();
       String? token = prefs.getString('jwt_token');
-      
+
       if (token == null) throw Exception('No authentication token');
 
       final response = await http.post(
-        Uri.parse('https://ukilchai.abrdns.com/api/group-chat/$groupId/add-member?memberId=$memberId&adminId=${widget.currentUserId}'),
+        Uri.parse(
+            'https://ukilchai.abrdns.com/api/group-chat/$groupId/add-member?memberId=$memberId&adminId=${widget.currentUserId}'),
         headers: {
           'Content-Type': 'application/json',
           'Authorization': 'Bearer $token',
@@ -206,19 +200,16 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// ৫. মেইন ফাংশন - গ্রুপ চেক এবং ক্রিয়েট/আপডেট
   Future<void> _checkAndCreateGroup() async {
-    // যদি ইতিমধ্যে প্রসেসিং হয় তাহরে ফিরে যান
     if (_isProcessing) return;
-    
+
     setState(() {
       _isProcessing = true;
     });
 
     try {
-      // ১. সেন্টার অ্যাডমিনদের লিস্ট নিন
       List<String> centerAdminIds = await _getAllCenterAdminIds();
-      
+
       if (centerAdminIds.isEmpty) {
         _showSnackBar('No center admins found', Colors.orange);
         setState(() {
@@ -227,15 +218,14 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
         return;
       }
 
-      // ২. বিদ্যমান গ্রুপ খোঁজুন
       GroupModel? existingGroup = await _findExistingGroup();
 
       if (existingGroup == null) {
-        // 🔹 গ্রুপ নেই - নতুন গ্রুপ তৈরি করুন
-        _showSnackBar('Creating group "${widget.currentUserName}"...', Colors.blue);
-        
+        _showSnackBar(
+            'Creating group "${widget.currentUserName}"...', Colors.blue);
+
         GroupModel? newGroup = await _createNewGroup(centerAdminIds);
-        
+
         if (newGroup != null) {
           _groupChatId = newGroup.id;
           _groupChatName = newGroup.groupName;
@@ -247,43 +237,37 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
           _showSnackBar('Failed to create group', Colors.red);
         }
       } else {
-        // 🔹 গ্রুপ আছে - মেম্বার চেক করুন
         _groupChatId = existingGroup.id;
         _groupChatName = existingGroup.groupName;
-        
-        // বর্তমান মেম্বার লিস্ট
+
         List<String> currentMembers = existingGroup.members;
-        
-        // কোন সেন্টার অ্যাডমিন নেই?
+
         List<String> missingAdmins = [];
         for (String adminId in centerAdminIds) {
           if (!currentMembers.contains(adminId)) {
             missingAdmins.add(adminId);
           }
         }
-        
+
         if (missingAdmins.isNotEmpty) {
           _showSnackBar(
             'Adding ${missingAdmins.length} new members to group...',
             Colors.blue,
           );
-          
+
           int addedCount = 0;
           for (String adminId in missingAdmins) {
             bool success = await _addMemberToGroup(existingGroup.id, adminId);
             if (success) addedCount++;
           }
-          
+
           if (addedCount > 0) {
             _showSnackBar(
               '$addedCount new members added to "Ukil Chai" group!',
               Colors.green,
             );
           } else {
-            _showSnackBar(
-              'No new members were added',
-              Colors.orange,
-            );
+            _showSnackBar('No new members were added', Colors.orange);
           }
         } else {
           _showSnackBar(
@@ -302,7 +286,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// ৬. SnackBar শো করার ফাংশন
   void _showSnackBar(String message, Color color) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -353,20 +336,16 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
-  /// 🔹 লাইভ চ্যাটে ক্লিক করলে প্রথম অ্যাডমিন গ্রুপে যাবে
   void _goToLiveChat() {
     if (widget.currentUserId != null && widget.currentUserName != null) {
-      // প্রথম অ্যাডমিন গ্রুপে নেভিগেট করুন
       _navigateToFirstAdminGroup();
     } else {
       _showSnackBar('User information not available', Colors.orange);
     }
   }
 
-  /// 🔹 চ্যাট লিস্টে যাওয়ার জন্য (যদি প্রয়োজন হয়)
   void _goToChatList() {
     if (widget.currentUserId != null && widget.currentUserName != null) {
-      // গ্রুপ চ্যাটে যাওয়ার আগে নিশ্চিত করুন গ্রুপ আছে
       _checkAndCreateGroup().then((_) {
         if (mounted) {
           Navigator.push(
@@ -383,6 +362,33 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     }
   }
 
+  // ==================== NEW: Find Advocate ====================
+
+  /// Opens the district picker with "AllDistrict" pre-selected so the user
+  /// can browse advocates across the whole country, or pick a district.
+  void _openFindAdvocate() {
+    final userId = widget.currentUserId;
+    final userName = widget.currentUserName;
+
+    if (userId == null || userId.isEmpty) {
+      _showSnackBar('User information not available', Colors.orange);
+      return;
+    }
+
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => DistrictSelectionPage(
+          preSelectedDistrict: 'AllDistrict',
+          currentUserId: userId,
+          currentUserName: userName ?? '',
+        ),
+      ),
+    );
+  }
+
+  // ==================== Build ====================
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -391,27 +397,17 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
         child: SingleChildScrollView(
           child: Column(
             children: [
-              // ===== হেডার সেকশন - গ্রিন কালার =====
               _buildHeader(),
-              
               const SizedBox(height: 16),
-              
-              // ===== স্ট্যাটাস ইন্ডিকেটর =====
               if (_isProcessing) _buildProcessingIndicator(),
-              
-              // ===== কন্ট্যাক্ট সেকশন =====
+
+              // ===== NEW: Find Advocate hero card =====
+              _buildFindAdvocateCard(),
+
+              const SizedBox(height: 20),
               _buildContactSection(),
-              
               const SizedBox(height: 24),
-              
-              // ===== হেল্প সেকশন =====
               _buildHelpSection(),
-              
-              const SizedBox(height: 24),
-              
-              // ===== চ্যাট বাটন =====
-              //_buildChatButton(),
-              
               const SizedBox(height: 30),
             ],
           ),
@@ -420,7 +416,91 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     );
   }
 
-  // ===== প্রসেসিং ইন্ডিকেটর =====
+  // ===== NEW: Find Advocate card =====
+  Widget _buildFindAdvocateCard() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Container(
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0xFF00695C),
+              Color(0xFF00897B),
+            ],
+          ),
+          borderRadius: BorderRadius.circular(18),
+          boxShadow: [
+            BoxShadow(
+              color: const Color(0xFF00695C).withOpacity(0.25),
+              blurRadius: 12,
+              spreadRadius: 1,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(18),
+            onTap: _openFindAdvocate,
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Row(
+                children: [
+                  Container(
+                    width: 56,
+                    height: 56,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withOpacity(0.18),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.location_on_rounded,
+                      color: Colors.white,
+                      size: 30,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Find an Advocate Near You',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        SizedBox(height: 4),
+                        Text(
+                          'Browse advocates by district — start anywhere or pick yours.',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 13,
+                            height: 1.3,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(
+                    Icons.arrow_forward_ios_rounded,
+                    color: Colors.white,
+                    size: 18,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildProcessingIndicator() {
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -455,7 +535,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     );
   }
 
-  // ===== হেডার =====
   Widget _buildHeader() {
     return Container(
       padding: const EdgeInsets.all(24),
@@ -542,7 +621,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     );
   }
 
-  // ===== কন্ট্যাক্ট সেকশন =====
   Widget _buildContactSection() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -560,7 +638,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
               ),
             ),
           ),
-          
           _buildContactCard(
             icon: Icons.phone,
             iconColor: Colors.green,
@@ -571,7 +648,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
             borderColor: const Color(0xFFA5D6A7),
             onTap: () => _makePhoneCall('+8801815696208'),
           ),
-          
           _buildContactCard(
             icon: Icons.chat,
             iconColor: Colors.green,
@@ -582,7 +658,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
             borderColor: const Color(0xFFA5D6A7),
             onTap: () => _launchURL('https://wa.me/8801815696208'),
           ),
-          
           _buildContactCard(
             icon: Icons.facebook,
             iconColor: const Color(0xFF1565C0),
@@ -593,7 +668,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
             borderColor: const Color(0xFF90CAF9),
             onTap: () => _launchURL('https://www.facebook.com/share/1LakTv4oRP/'),
           ),
-          
           _buildContactCard(
             icon: Icons.work,
             iconColor: const Color(0xFF1565C0),
@@ -602,9 +676,9 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
             action: 'Follow',
             bgColor: const Color(0xFFE3F2FD),
             borderColor: const Color(0xFF90CAF9),
-            onTap: () => _launchURL('https://www.linkedin.com/company/%E0%A6%89%E0%A6%95%E0%A6%BF%E0%A6%B2-ukil/'),
+            onTap: () => _launchURL(
+                'https://www.linkedin.com/company/%E0%A6%89%E0%A6%95%E0%A6%BF%E0%A6%B2-ukil/'),
           ),
-          
           _buildContactCard(
             icon: Icons.email,
             iconColor: const Color(0xFFE65100),
@@ -615,7 +689,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
             borderColor: const Color(0xFFFFCC80),
             onTap: () => _sendEmail('support@ukil.com.bd'),
           ),
-          
           _buildContactCard(
             icon: Icons.live_help,
             iconColor: const Color(0xFF6A1B9A),
@@ -624,14 +697,24 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
             action: 'Start Chat',
             bgColor: const Color(0xFFF3E5F5),
             borderColor: const Color(0xFFCE93D8),
-            onTap: _goToLiveChat, // 🔹 এখানে পরিবর্তন - সরাসরি অ্যাডমিন গ্রুপে যাবে
+            onTap: _goToLiveChat,
+          ),
+          // NEW contact card so users can find an advocate from the grid too
+          _buildContactCard(
+            icon: Icons.person_search_rounded,
+            iconColor: const Color(0xFF00695C),
+            title: 'Chat with district representative',
+            subtitle: 'Browse representative by district',
+            action: 'Explore',
+            bgColor: const Color(0xFFE0F2F1),
+            borderColor: const Color(0xFF80CBC4),
+            onTap: _openFindAdvocate,
           ),
         ],
       ),
     );
   }
 
-  // ===== কন্ট্যাক্ট কার্ড =====
   Widget _buildContactCard({
     required IconData icon,
     required Color iconColor,
@@ -650,7 +733,8 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
         border: Border.all(color: borderColor, width: 1.5),
       ),
       child: ListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         leading: Container(
           width: 50,
           height: 50,
@@ -699,7 +783,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     );
   }
 
-  // ===== হেল্প সেকশন =====
   Widget _buildHelpSection() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -734,7 +817,8 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
               children: [
                 _buildHelpItem('General legal information and guidance'),
                 _buildDivider(),
-                _buildHelpItem('Questions about legal rights and procedures'),
+                _buildHelpItem(
+                    'Questions about legal rights and procedures'),
                 _buildDivider(),
                 _buildHelpItem('Help with documents and legal processes'),
                 _buildDivider(),
@@ -747,7 +831,6 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     );
   }
 
-  // ===== হেল্প আইটেম =====
   Widget _buildHelpItem(String text) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
@@ -774,71 +857,11 @@ class _FreeConsultantPageState extends State<FreeConsultantPage> {
     );
   }
 
-  // ===== ডিভাইডার =====
   Widget _buildDivider() {
     return Divider(
       height: 0.5,
       color: Colors.grey.shade200,
       thickness: 0.5,
-    );
-  }
-
-  // ===== চ্যাট বাটন =====
-  Widget _buildChatButton() {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: GestureDetector(
-        onTap: _isProcessing ? null : _goToLiveChat,
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                Color(0xFF00695C),
-                Color(0xFF00897B),
-                Color(0xFF26A69A),
-              ],
-            ),
-            borderRadius: BorderRadius.circular(16),
-            boxShadow: [
-              BoxShadow(
-                color: const Color(0xFF00695C).withOpacity(0.3),
-                spreadRadius: 2,
-                blurRadius: 8,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              if (_isProcessing)
-                const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: Colors.white,
-                  ),
-                )
-              else
-                const Icon(Icons.chat_bubble, color: Colors.white),
-              const SizedBox(width: 12),
-              Text(
-                _isProcessing ? 'Setting up...' : 'Start Chat with Advocate',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

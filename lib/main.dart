@@ -1,14 +1,14 @@
 import 'dart:convert';
-import 'package:advocatechai/AdvocatePages/AdvocateFilterPage.dart';
-import 'package:advocatechai/PostRelatedPages/post_feed_page.dart';
-import 'package:advocatechai/ProfilePage/ProfileAvatar.dart';
-import 'package:advocatechai/ProfilePage/ProfileImageWidget.dart';
+import '../AdvocatePages/AdvocateFilterPage.dart';
+import '../PostRelatedPages/post_feed_page.dart';
+import '../ProfilePage/ProfileAvatar.dart';
+import '../ProfilePage/ProfileImageWidget.dart';
 //import 'package:advocatechai/AdvocatePages/AdvocateHomePage.dart';
 import '../DirectorsPages/director_profile_page.dart';
 import '../ShareholderPages/shareholder_profile_page.dart';
 import '../DirectorsPages/director_list_page.dart';
 import '../ShareholderPages/shareholder_list_page.dart';
-import 'package:advocatechai/AdvocatePages/advocate_home_page_pageview.dart';
+import '../AdvocatePages/advocate_home_page_pageview.dart';
 import '../DirectorsPages/DirectorRegistrationScreen.dart';
 import '../ShareholderPages/shareholder_registration_screen.dart';
 import '../CompanyPages/company_registration_screen.dart';
@@ -23,6 +23,7 @@ import 'package:advocatechai/Auth/AuthService.dart';
 import 'TermsAndPrivacyScreen.dart';
 import 'AboutUkilScreen.dart';
 import 'ChatRelatedPages/AllUserChatListScreen.dart';
+import 'ChatRelatedPages/chat_list_screen.dart';
 import 'ChatRelatedPages/district_selection_page.dart';
 import 'ChatRelatedPages/user_active_service.dart';
 import 'HomePage.dart';
@@ -719,11 +720,12 @@ class _MyHomePageState extends State<MyHomePage> {
       body: isLoading
           ? const SplashScreen() // ✅ এখানে SplashScreen ব্যবহার
           : (_selectedIndex == 3 && _userId != null)
-              ? DistrictSelectionPage(
+              ? /*DistrictSelectionPage(
                   preSelectedDistrict: "AllDistrict",
                   currentUserId: _userId,
                   currentUserName: _userName,
-                )
+                )*/
+                ChatListScreen(currentUserId: _userId ?? '', currentUserName: _userName ?? '')
               : bottomPages[_selectedIndex],
     );
   }
