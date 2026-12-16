@@ -18,6 +18,9 @@ import '../Auth/AuthService.dart';
 import 'AttachmentViewer.dart';
 import 'case_tracking.dart';
 import '../PageTransition.dart';
+// --- NEW ---
+import 'case_comment_model.dart';
+import 'case_comment_service.dart';
 
 class CaseDetailsPage extends StatefulWidget {
   final CaseModel caseModel;
@@ -35,14 +38,22 @@ class CaseDetailsPage extends StatefulWidget {
   State<CaseDetailsPage> createState() => _CaseDetailsPageState();
 }
 
-class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProviderStateMixin {
+class _CaseDetailsPageState extends State<CaseDetailsPage>
+    with SingleTickerProviderStateMixin {
   late AnimationController _animationController;
   late Animation<double> _fadeAnimation;
-  
+
   final String baseUrl = "${BASE_URL.Urls().baseURL}case";
 
-  // List of available transition types for random selection
-  final List<PageTransitionType> _transitionTypes = AnimatedRoute.getCompanySafeAnimations();
+  final List<PageTransitionType> _transitionTypes =
+      AnimatedRoute.getCompanySafeAnimations();
+
+  // ---- Comments state ----
+  List<CaseComment> _comments = [];
+  bool _loadingComments = true;
+  String? _currentUserId;
+  String? _advocateUserId;
+  bool _canComment = false;
 
   @override
   void initState() {
@@ -56,6 +67,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
       curve: Curves.easeInOut,
     );
     _animationController.forward();
+
+    _initComments();
   }
 
   @override
@@ -64,8 +77,304 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
     super.dispose();
   }
 
+  // ===========================================================================
+  // COMMENTS LOGIC
+  // ===========================================================================
+
+  Future<void> _initComments() async {
+    final prefs = await SharedPreferences.getInstance();
+    final uid = prefs.getString('userId');
+    if (mounted) setState(() => _currentUserId = uid);
+
+    await _loadComments();
+    await _loadAdvocateUserId();
+    _updateCanComment();
+  }
+
+  Future<void> _loadComments() async {
+    if (mounted) setState(() => _loadingComments = true);
+    try {
+      final list =
+          await CaseCommentService.getCommentsByCase(widget.caseModel.id);
+      // newest first
+      list.sort((a, b) => b.sendingTime.compareTo(a.sendingTime));
+      if (mounted) {
+        setState(() {
+          _comments = list;
+          _loadingComments = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _comments = [];
+          _loadingComments = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to load comments: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _loadAdvocateUserId() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('jwt_token') ?? '';
+      final res = await http.get(
+        Uri.parse(
+            "${BASE_URL.Urls().baseURL}advocate/${widget.caseModel.advocateId}"),
+        headers: {
+          "content-type": "application/json",
+          "Authorization": "Bearer $token",
+        },
+      );
+      if (res.statusCode == 200) {
+        final body = jsonDecode(res.body);
+        _advocateUserId = body["userId"]?.toString();
+      }
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  void _updateCanComment() {
+    final uid = _currentUserId;
+    final canComment = uid != null &&
+        (uid == widget.caseModel.userId ||
+            (_advocateUserId != null && uid == _advocateUserId));
+    if (mounted) setState(() => _canComment = canComment);
+  }
+
+  String _authorName(CaseComment c) {
+    if (c.userId == _currentUserId) return 'You';
+    if (c.userId == widget.caseModel.userId) {
+      return widget.caseModel.userFullName ?? widget.caseModel.userName;
+    }
+    return widget.caseModel.advocateFullName ??
+        widget.caseModel.advocateName ??
+        'Advocate';
+  }
+
+  String _authorRole(CaseComment c) {
+    if (c.userId == widget.caseModel.userId) return 'Client';
+    return 'Advocate';
+  }
+
+  String _formatTimestamp(DateTime dt) {
+    final local = dt.toLocal();
+    final now = DateTime.now();
+    final diff = now.difference(local);
+    if (diff.inSeconds < 60) return 'Just now';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+    if (diff.inHours < 24) return '${diff.inHours}h ago';
+    if (diff.inDays < 7) return '${diff.inDays}d ago';
+    return '${local.day}/${local.month}/${local.year}';
+  }
+
+  Future<void> _showAddCommentDialog() async {
+    final controller = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.grey.shade900,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Text(
+          "Add Comment",
+          style: GoogleFonts.poppins(
+              color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: TextField(
+          controller: controller,
+          maxLines: 4,
+          autofocus: true,
+          style: GoogleFonts.inter(color: Colors.white),
+          decoration: InputDecoration(
+            hintText: "Write your comment...",
+            hintStyle: GoogleFonts.inter(color: Colors.grey.shade500),
+            filled: true,
+            fillColor: Colors.grey.shade800,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text("Cancel",
+                style: GoogleFonts.inter(color: Colors.grey.shade400)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.deepPurple.shade600,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            ),
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text("Post"),
+          ),
+        ],
+      ),
+    );
+
+    if (result == null || result.isEmpty) return;
+    await _submitAddComment(result);
+  }
+
+  Future<void> _submitAddComment(String text) async {
+    try {
+      await CaseCommentService.addComment(
+        caseId: widget.caseModel.id,
+        comment: text,
+        userId: _currentUserId,
+      );
+      await _loadComments();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Comment added')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to add comment: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _showEditCommentDialog(CaseComment comment) async {
+    final controller = TextEditingController(text: comment.comment);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.grey.shade900,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Text(
+          "Edit Comment",
+          style: GoogleFonts.poppins(
+              color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: TextField(
+          controller: controller,
+          maxLines: 4,
+          autofocus: true,
+          style: GoogleFonts.inter(color: Colors.white),
+          decoration: InputDecoration(
+            filled: true,
+            fillColor: Colors.grey.shade800,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text("Cancel",
+                style: GoogleFonts.inter(color: Colors.grey.shade400)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.deepPurple.shade600,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            ),
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text("Save"),
+          ),
+        ],
+      ),
+    );
+
+    if (result == null || result.isEmpty || result == comment.comment) return;
+    try {
+      await CaseCommentService.updateComment(
+        id: comment.id!,
+        caseId: comment.caseId,
+        comment: result,
+        userId: _currentUserId,
+      );
+      await _loadComments();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Comment updated')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to update: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _confirmDeleteComment(CaseComment comment) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.grey.shade900,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Text(
+          "Delete Comment",
+          style: GoogleFonts.poppins(
+              color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: Text(
+          "Delete this comment? This cannot be undone.",
+          style: GoogleFonts.inter(color: Colors.grey.shade300),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text("Cancel",
+                style: GoogleFonts.inter(color: Colors.grey.shade400)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text("Delete"),
+          ),
+        ],
+      ),
+    );
+
+    if (ok != true) return;
+    try {
+      await CaseCommentService.deleteComment(
+        id: comment.id!,
+        userId: _currentUserId,
+      );
+      await _loadComments();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Comment deleted')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to delete: $e')),
+        );
+      }
+    }
+  }
+
+  // ===========================================================================
+  // EXISTING HELPERS
+  // ===========================================================================
+
   PageTransitionType _getRandomTransition() {
-    final random = DateTime.now().millisecondsSinceEpoch % _transitionTypes.length;
+    final random =
+        DateTime.now().millisecondsSinceEpoch % _transitionTypes.length;
     return _transitionTypes[random];
   }
 
@@ -152,7 +461,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Text(
           "Delete Case",
-          style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold),
+          style: GoogleFonts.poppins(
+              color: Colors.white, fontWeight: FontWeight.bold),
         ),
         content: Text(
           "Are you sure you want to delete this case?\nThis action cannot be undone.",
@@ -161,12 +471,14 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: Text("Cancel", style: GoogleFonts.inter(color: Colors.grey.shade400)),
+            child: Text("Cancel",
+                style: GoogleFonts.inter(color: Colors.grey.shade400)),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.red.shade700,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
             ),
             onPressed: () async {
               Navigator.pop(dialogContext, true);
@@ -176,7 +488,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                   barrierDismissible: false,
                   builder: (_) => AlertDialog(
                     backgroundColor: Colors.grey.shade900,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20)),
                     title: Text(
                       "Deleting Case",
                       style: GoogleFonts.poppins(color: Colors.white),
@@ -189,7 +502,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                         Text(
                           "Deleting case...\nPlease wait",
                           textAlign: TextAlign.center,
-                          style: GoogleFonts.inter(color: Colors.grey.shade300),
+                          style:
+                              GoogleFonts.inter(color: Colors.grey.shade300),
                         ),
                       ],
                     ),
@@ -229,7 +543,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
               color: Colors.deepPurple.shade50,
               borderRadius: BorderRadius.circular(10),
             ),
-            child: Icon(icon ?? Icons.info, size: 20, color: Colors.deepPurple.shade600),
+            child: Icon(icon ?? Icons.info,
+                size: 20, color: Colors.deepPurple.shade600),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -276,7 +591,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
             color: Colors.deepPurple.shade50,
             borderRadius: BorderRadius.circular(10),
           ),
-          child: Icon(Icons.insert_drive_file, color: Colors.deepPurple.shade600, size: 20),
+          child: Icon(Icons.insert_drive_file,
+              color: Colors.deepPurple.shade600, size: 20),
         ),
         title: Text(
           id.length > 30 ? '${id.substring(0, 27)}...' : id,
@@ -286,7 +602,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
           mainAxisSize: MainAxisSize.min,
           children: [
             IconButton(
-              icon: Icon(Icons.visibility, color: Colors.deepPurple.shade600, size: 20),
+              icon: Icon(Icons.visibility,
+                  color: Colors.deepPurple.shade600, size: 20),
               onPressed: () {
                 SharedPreferences.getInstance().then((prefs) {
                   final token = prefs.getString('jwt_token') ?? '';
@@ -298,7 +615,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
               },
             ),
             IconButton(
-              icon: Icon(Icons.download, color: Colors.deepPurple.shade600, size: 20),
+              icon: Icon(Icons.download,
+                  color: Colors.deepPurple.shade600, size: 20),
               onPressed: () {
                 SharedPreferences.getInstance().then((prefs) {
                   final token = prefs.getString('jwt_token') ?? '';
@@ -315,6 +633,298 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
     );
   }
 
+  // ===========================================================================
+  // COMMENTS UI WIDGETS
+  // ===========================================================================
+
+  Widget _buildCommentTile(CaseComment c) {
+    final isMine = c.userId == _currentUserId;
+    final author = _authorName(c);
+    final role = _authorRole(c);
+    final initials = author.trim().isEmpty
+        ? '?'
+        : author.trim().split(' ').map((e) => e[0]).take(2).join().toUpperCase();
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.grey.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: isMine ? Colors.deepPurple.shade200 : Colors.grey.shade200,
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          CircleAvatar(
+            radius: 18,
+            backgroundColor: isMine
+                ? Colors.deepPurple.shade100
+                : Colors.grey.shade300,
+            child: Text(
+              initials,
+              style: GoogleFonts.poppins(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: isMine
+                    ? Colors.deepPurple.shade700
+                    : Colors.grey.shade800,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        author,
+                        style: GoogleFonts.poppins(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.grey.shade800,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: role == 'Advocate'
+                            ? Colors.amber.shade100
+                            : Colors.blue.shade50,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        role,
+                        style: GoogleFonts.inter(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: role == 'Advocate'
+                              ? Colors.amber.shade800
+                              : Colors.blue.shade700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _formatTimestamp(c.sendingTime),
+                  style: GoogleFonts.inter(
+                    fontSize: 11,
+                    color: Colors.grey.shade500,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  c.comment,
+                  style: GoogleFonts.inter(
+                    fontSize: 14,
+                    color: Colors.grey.shade800,
+                    height: 1.4,
+                  ),
+                ),
+                if (isMine) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      InkWell(
+                        onTap: () => _showEditCommentDialog(c),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 2),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.edit,
+                                  size: 14,
+                                  color: Colors.deepPurple.shade400),
+                              const SizedBox(width: 4),
+                              Text('Edit',
+                                  style: GoogleFonts.inter(
+                                    fontSize: 12,
+                                    color: Colors.deepPurple.shade400,
+                                    fontWeight: FontWeight.w600,
+                                  )),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      InkWell(
+                        onTap: () => _confirmDeleteComment(c),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 2),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.delete_outline,
+                                  size: 14, color: Colors.red.shade400),
+                              const SizedBox(width: 4),
+                              Text('Delete',
+                                  style: GoogleFonts.inter(
+                                    fontSize: 12,
+                                    color: Colors.red.shade400,
+                                    fontWeight: FontWeight.w600,
+                                  )),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCommentsCard() {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.grey.withOpacity(0.1),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Header
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.deepPurple.shade50,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(Icons.forum_outlined,
+                      size: 20, color: Colors.deepPurple.shade600),
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  "Case Comments",
+                  style: GoogleFonts.poppins(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.deepPurple.shade700,
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.deepPurple.shade50,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    "${_comments.length}",
+                    style: GoogleFonts.inter(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.deepPurple.shade600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+
+            // List
+            if (_loadingComments)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_comments.isEmpty)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Column(
+                    children: [
+                      Icon(Icons.chat_bubble_outline,
+                          size: 48, color: Colors.grey.shade400),
+                      const SizedBox(height: 8),
+                      Text(
+                        "No comments yet",
+                        style: GoogleFonts.inter(
+                          fontSize: 14,
+                          color: Colors.grey.shade500,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      if (!_canComment)
+                        Text(
+                          "Only the client and assigned advocate can comment.",
+                          textAlign: TextAlign.center,
+                          style: GoogleFonts.inter(
+                            fontSize: 12,
+                            color: Colors.grey.shade400,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              ..._comments.map(_buildCommentTile),
+
+            // Add comment button
+            if (_canComment) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.add_comment_outlined,
+                      color: Colors.deepPurple),
+                  label: Text(
+                    "Add Comment",
+                    style: GoogleFonts.inter(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.deepPurple.shade600,
+                    ),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    side: BorderSide(color: Colors.deepPurple.shade200),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  onPressed: _showAddCommentDialog,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // BUILD
+  // ===========================================================================
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -329,21 +939,21 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
           ),
         ),
         centerTitle: true,
-        backgroundColor: const Color(0xFF1A237E), // Deep Navy
+        backgroundColor: const Color(0xFF1A237E),
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_ios, color: Colors.white),
           onPressed: () => Navigator.pop(context),
         ),
         flexibleSpace: Container(
-          decoration: BoxDecoration(
+          decoration: const BoxDecoration(
             gradient: LinearGradient(
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
               colors: [
-                Color(0xFF1A237E), // Deep Navy
-                Color(0xFF283593), // Indigo
-                Color(0xFF3949AB), // Lighter Indigo
+                Color(0xFF1A237E),
+                Color(0xFF283593),
+                Color(0xFF3949AB),
               ],
             ),
           ),
@@ -358,12 +968,12 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
               // Case Header Card
               Container(
                 decoration: BoxDecoration(
-                  gradient: LinearGradient(
+                  gradient: const LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                     colors: [
-                      Color(0xFF1A237E), // Deep Navy
-                      Color(0xFF283593), // Indigo
+                      Color(0xFF1A237E),
+                      Color(0xFF283593),
                     ],
                   ),
                   borderRadius: BorderRadius.circular(24),
@@ -388,7 +998,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                               color: Colors.white.withOpacity(0.2),
                               borderRadius: BorderRadius.circular(16),
                             ),
-                            child: const Icon(Icons.gavel, color: Colors.white, size: 28),
+                            child: const Icon(Icons.gavel,
+                                color: Colors.white, size: 28),
                           ),
                           const SizedBox(width: 16),
                           Expanded(
@@ -459,10 +1070,21 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                         ),
                       ),
                       const SizedBox(height: 16),
-                      _infoRow("Case Type", widget.caseModel.caseType, icon: Icons.category),
-                      _infoRow("Client", widget.caseModel.userFullName ?? widget.caseModel.userName, icon: Icons.person),
-                      _infoRow("Advocate", (widget.caseModel.advocateFullName ?? widget.caseModel.advocateName) ?? "Not Assigned", icon: Icons.gavel),
-                      _infoRow("Issued Date", widget.caseModel.issuedTime, icon: Icons.calendar_today),
+                      _infoRow("Case Type", widget.caseModel.caseType,
+                          icon: Icons.category),
+                      _infoRow(
+                          "Client",
+                          widget.caseModel.userFullName ??
+                              widget.caseModel.userName,
+                          icon: Icons.person),
+                      _infoRow(
+                          "Advocate",
+                          (widget.caseModel.advocateFullName ??
+                                  widget.caseModel.advocateName) ??
+                              "Not Assigned",
+                          icon: Icons.gavel),
+                      _infoRow("Issued Date", widget.caseModel.issuedTime,
+                          icon: Icons.calendar_today),
                     ],
                   ),
                 ),
@@ -495,7 +1117,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                               color: Colors.deepPurple.shade50,
                               borderRadius: BorderRadius.circular(10),
                             ),
-                            child: Icon(Icons.attachment, size: 20, color: Colors.deepPurple.shade600),
+                            child: Icon(Icons.attachment,
+                                size: 20, color: Colors.deepPurple.shade600),
                           ),
                           const SizedBox(width: 12),
                           Text(
@@ -508,7 +1131,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                           ),
                           const Spacer(),
                           Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 4),
                             decoration: BoxDecoration(
                               color: Colors.deepPurple.shade50,
                               borderRadius: BorderRadius.circular(12),
@@ -531,7 +1155,8 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                             padding: const EdgeInsets.all(32),
                             child: Column(
                               children: [
-                                Icon(Icons.attach_file, size: 48, color: Colors.grey.shade400),
+                                Icon(Icons.attach_file,
+                                    size: 48, color: Colors.grey.shade400),
                                 const SizedBox(height: 8),
                                 Text(
                                   "No attachments available",
@@ -545,11 +1170,16 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                           ),
                         )
                       else
-                        ...widget.caseModel.attachmentsId.map((id) => _buildAttachmentTile(id)),
+                        ...widget.caseModel.attachmentsId
+                            .map((id) => _buildAttachmentTile(id)),
                     ],
                   ),
                 ),
               ),
+              const SizedBox(height: 20),
+
+              // ================= NEW: Comments Card =================
+              _buildCommentsCard(),
               const SizedBox(height: 20),
 
               // Action Buttons
@@ -602,14 +1232,16 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                                     Text(
                                       "Loading Case Tracking...\nPlease wait",
                                       textAlign: TextAlign.center,
-                                      style: GoogleFonts.inter(color: Colors.white),
+                                      style: GoogleFonts.inter(
+                                          color: Colors.white),
                                     ),
                                   ],
                                 ),
                               ),
                             );
 
-                            SharedPreferences prefs = await SharedPreferences.getInstance();
+                            SharedPreferences prefs =
+                                await SharedPreferences.getInstance();
                             final token = prefs.getString('jwt_token') ?? '';
                             String? advocateUserId;
 
@@ -635,12 +1267,16 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                               CaseTracking(
                                 caseId: widget.caseModel.id,
                                 caseName: widget.caseModel.caseName,
-                                caseLawyer: widget.caseModel.advocateFullName ?? widget.caseModel.advocateName,
+                                caseLawyer: widget.caseModel.advocateFullName ??
+                                    widget.caseModel.advocateName,
                                 issuedTime: widget.caseModel.issuedTime,
                                 token: token,
                                 advocateUserId: advocateUserId,
-                                userName: widget.caseModel.userFullName ?? widget.caseModel.userName,
-                                userId: widget.caseModel.userId == widget.userId ? widget.userId : null,
+                                userName: widget.caseModel.userFullName ??
+                                    widget.caseModel.userName,
+                                userId: widget.caseModel.userId == widget.userId
+                                    ? widget.userId
+                                    : null,
                                 advocateId: widget.caseModel.advocateId,
                               ),
                             );
@@ -680,7 +1316,9 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                       FutureBuilder<CaseJudgment?>(
                         future: loadJudgment(),
                         builder: (context, snapshot) {
-                          if (!isOwner || !snapshot.hasData || snapshot.data == null) {
+                          if (!isOwner ||
+                              !snapshot.hasData ||
+                              snapshot.data == null) {
                             return const SizedBox();
                           }
 
@@ -707,15 +1345,18 @@ class _CaseDetailsPageState extends State<CaseDetailsPage> with SingleTickerProv
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: Colors.orange.shade600,
                                 foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(vertical: 14),
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 14),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(14),
                                 ),
                                 elevation: 2,
                               ),
                               onPressed: () async {
-                                SharedPreferences prefs = await SharedPreferences.getInstance();
-                                final token = prefs.getString('jwt_token') ?? '';
+                                SharedPreferences prefs =
+                                    await SharedPreferences.getInstance();
+                                final token =
+                                    prefs.getString('jwt_token') ?? '';
                                 _navigateWithRandomTransition(
                                   context,
                                   AppealCasePage(
