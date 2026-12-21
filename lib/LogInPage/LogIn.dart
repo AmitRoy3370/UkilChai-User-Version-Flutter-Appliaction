@@ -1,6 +1,4 @@
-// LogIn.dart - Fixed version
-// Routes to /auth/login, /auth/login/email, or /auth/login/phone
-// based on whether the user typed a username, email, or phone number.
+// LogIn.dart - 2FA-enforced, channel-aware version
 import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
@@ -11,19 +9,14 @@ import '../Auth/AuthService.dart';
 import '../ChatRelatedPages/user_active_service.dart';
 import '../RegistrationPage/RegistrationPage.dart';
 import 'package:advocatechai/Utils/BaseURL.dart' as baseURL;
-import '../DirectorsPages/director_service.dart';
 import '../Utils/BaseURL.dart' as BASE_URL;
 import '../main.dart';
-import '../DirectorsPages/director_response.dart';
-import '../ShareholderPages/shareholder_service.dart';
 
 class LogIn extends StatefulWidget {
   const LogIn({super.key});
 
   @override
-  State<StatefulWidget> createState() {
-    return LogInState();
-  }
+  State<StatefulWidget> createState() => LogInState();
 }
 
 class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
@@ -57,30 +50,19 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
   Future<bool> doesItVisible() async {
     SharedPreferences prefs = await SharedPreferences.getInstance();
     String token = prefs.getString("jwt_token") ?? "";
-
-    if (token.isEmpty) {
-      return false;
-    }
+    if (token.isEmpty) return false;
 
     String allAthleteURL = "${baseURL.Urls().baseURL}advocate/all";
-    Uri uri = Uri.parse(allAthleteURL);
-
-    var response = await http.get(
-      uri,
+    final response = await http.get(
+      Uri.parse(allAthleteURL),
       headers: {
         "Authorization": "Bearer $token",
         "Content-Type": "application/json",
       },
     );
+    if (response.statusCode == 403) return false;
 
-    if (response.statusCode == 403) {
-      return false;
-    }
-
-    setState(() {
-      isVisible = true;
-    });
-
+    setState(() => isVisible = true);
     return true;
   }
 
@@ -97,48 +79,33 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
             'Authorization': 'Bearer $token',
           },
         );
-
         if (response.statusCode == 200) {
           final body = jsonDecode(response.body);
           await UserActiveService.updateUserActive(
-            body["id"],
-            userId,
-            active,
-            token,
-          );
+              body["id"], userId, active, token);
         } else {
           await UserActiveService.addUserActive(userId, active, token);
         }
       }
     } catch (e) {
-      print(e);
+      debugPrint("setUserActive error: $e");
     }
   }
 
-  // ============================================================
-  // ✅ Detect: email / phone / username
-  // ============================================================
+  // ---------- identifier detection ----------
   String _detectLoginType(String input) {
     final trimmed = input.trim();
-
-    // 1) Email
     final emailRegex = RegExp(r'^[\w\.\-\+]+@([\w\-]+\.)+[a-zA-Z]{2,}$');
-    if (emailRegex.hasMatch(trimmed)) {
-      return 'email';
-    }
+    if (emailRegex.hasMatch(trimmed)) return 'email';
 
-    // 2) Phone — digits only, optional leading +, length 7–15
     final digitsOnly = trimmed.replaceAll(RegExp(r'\D'), '');
     final looksLikePhone = RegExp(r'^\+?[\d\s\-\(\)]+$').hasMatch(trimmed);
     if (looksLikePhone && digitsOnly.length >= 7 && digitsOnly.length <= 15) {
       return 'phone';
     }
-
-    // 3) Fallback: username
     return 'username';
   }
 
-  // Keep only digits; preserve leading +
   String _normalizePhone(String input) {
     final trimmed = input.trim();
     final hasPlus = trimmed.startsWith('+');
@@ -146,46 +113,33 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
     return hasPlus ? '+$digits' : digits;
   }
 
-  // ============================================================
-  // ✅ Build the URL for the given login type.
-  //    - username → /auth/login                (JSON body)
-  //    - email    → /auth/login/email?email=..&password=..
-  //    - phone    → /auth/login/phone?phone=..&password=..
-  // ============================================================
   Uri _buildLoginUri(String loginType, String identifier, String password) {
     final base = baseURL.Urls().baseURL;
-
     switch (loginType) {
       case 'email':
-        return Uri.parse("${base}auth/login/email").replace(
-          queryParameters: {
-            "email": identifier,
-            "password": password,
-          },
-        );
+        return Uri.parse("${base}auth/login/email").replace(queryParameters: {
+          "email": identifier,
+          "password": password,
+        });
       case 'phone':
-        return Uri.parse("${base}auth/login/phone").replace(
-          queryParameters: {
-            "phone": identifier,
-            "password": password,
-          },
-        );
-      case 'username':
+        return Uri.parse("${base}auth/login/phone").replace(queryParameters: {
+          "phone": identifier,
+          "password": password,
+        });
       default:
         return Uri.parse("${base}auth/login");
     }
   }
 
+  // ============================================================
+  // Submit → login → (2FA verify if required) → save token
+  // ============================================================
   Future<void> _submitForm() async {
     final String rawIdentifier = identifierController.text.trim();
     final String password = passwordController.text;
 
     if (rawIdentifier.isEmpty || password.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("Please enter username/email/phone and password"),
-        ),
-      );
+      _showError("Please enter username/email/phone and password");
       return;
     }
 
@@ -196,18 +150,9 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
     setState(() => _isLoading = true);
 
     final Uri uri = _buildLoginUri(loginType, identifier, password);
-
-    // Username login still uses the JSON body (existing contract).
-    // Email/phone login passes everything via query params (new contract).
     final Map<String, dynamic> body = loginType == 'username'
         ? {"userName": identifier, "password": password}
         : {};
-
-    print("🔍 Detected type : $loginType");
-    print("🌐 Endpoint      : $uri");
-    if (body.isNotEmpty) {
-      print("📤 Body          : ${jsonEncode(body)}");
-    }
 
     http.Response logInResponse;
     try {
@@ -224,65 +169,143 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
 
     setState(() => _isLoading = false);
 
-    print("📥 Status        : ${logInResponse.statusCode}");
-    print("📥 Body          : ${logInResponse.body}");
+    if (logInResponse.statusCode != 200 && logInResponse.statusCode != 201) {
+      _showError(
+          _describeLoginError(logInResponse.statusCode, uri, logInResponse.body));
+      return;
+    }
 
-    if (logInResponse.statusCode == 200 || logInResponse.statusCode == 201) {
-      final decoded = jsonDecode(logInResponse.body);
-      final userId = decoded["userId"];
-      final String token = decoded["token"];
+    // -------- Parse login response --------
+    Map<String, dynamic> decoded;
+    try {
+      decoded = jsonDecode(logInResponse.body) as Map<String, dynamic>;
+    } catch (_) {
+      _showError("Malformed server response");
+      return;
+    }
 
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString("jwt_token", token);
-      await prefs.setString("userId", userId);
+    final String? token = decoded["token"] as String?;
+    final String? userId = decoded["userId"] as String?;
 
-      String? directorId, holderId;
+    if (token == null || userId == null) {
+      _showError("Server did not return a session. Cannot continue.");
+      return;
+    }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Logged in successfully...")),
+    // 2FA fields — the backend sends the OTP directly via email/SMS.
+    final bool mfaRequired = decoded["mfaRequired"] == true;
+    final String? challengeId = decoded["challengeId"] as String?;
+    final String? channel = decoded["channel"] as String?; // "EMAIL" | "SMS"
+    final String? target = decoded["target"] as String?; // masked address
+
+    // -------- Case A: user has no email and no phone → skip 2FA --------
+    if (!mfaRequired) {
+      await _finalizeLogin(token, userId);
+      return;
+    }
+
+    // -------- Case B: 2FA required --------
+    if (challengeId == null) {
+      _showError("Server said 2FA is required but returned no challenge.");
+      return;
+    }
+
+    final String? enteredCode = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => TwoFactorDialog(
+        challengeId: challengeId,
+        channel: channel ?? "EMAIL",
+        target: target ?? "your registered contact",
+      ),
+    );
+
+    if (enteredCode == null || enteredCode.isEmpty) {
+      _showError("2FA cancelled. You are not logged in.");
+      return;
+    }
+
+    final bool verified = await _verify2FA(challengeId, enteredCode);
+    if (!verified) {
+      // _verify2FA already showed the error. Do NOT save the token.
+      return;
+    }
+
+    await _finalizeLogin(token, userId);
+  }
+
+  // ============================================================
+  // Persist session + navigate — only called after 2FA succeeds
+  // (or when mfaRequired == false)
+  // ============================================================
+  Future<void> _finalizeLogin(String token, String userId) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString("jwt_token", token);
+    await prefs.setString("userId", userId);
+
+    AuthService.saveToken(token);
+    AuthService.saveUserId(userId);
+    setUserActive(true);
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text("Logged in successfully...")),
+    );
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MyHomePage(
+          title: 'উকিল',
+          directorId: null,
+          userId: userId,
+          shareHolderId: null,
+        ),
+      ),
+      (route) => false,
+    );
+  }
+
+  // ============================================================
+  // POST /auth/2fa/verify — returns true only on 200
+  // ============================================================
+  Future<bool> _verify2FA(String challengeId, String otp) async {
+    final uri = Uri.parse("${baseURL.Urls().baseURL}auth/2fa/verify");
+    try {
+      final resp = await http.post(
+        uri,
+        headers: {"Content-Type": "application/json"},
+        body: jsonEncode({"challengeId": challengeId, "otp": otp}),
       );
 
-      setState(() => isVisible = true);
+      if (resp.statusCode == 200) return true;
 
-      AuthService.saveToken(token);
-      AuthService.saveUserId(userId);
-      setUserActive(true);
-
-      if (mounted) {
-        Navigator.pushAndRemoveUntil(
-          context,
-          MaterialPageRoute(
-            builder: (context) => MyHomePage(
-              title: 'উকিল',
-              directorId: directorId,
-              userId: userId,
-              shareHolderId: holderId,
-            ),
-          ),
-          (route) => false,
-        );
-      }
-    } else {
-      String message;
-      final code = logInResponse.statusCode;
-      final respBody = logInResponse.body;
-
-      if (code == 401 || code == 403) {
-        message = "Access denied ($code). Endpoint: $uri\n"
-            "If this is /auth/login/email or /auth/login/phone, "
-            "verify it is whitelisted in your SecurityConfig.";
-      } else if (code == 404) {
-        message = "Endpoint not found: $uri";
-      } else if (code == 400) {
-        message = "Bad request ($code). Server rejected the request shape.";
-      } else if (code >= 500) {
-        message = "Server error ($code). Please try again.";
-      } else {
-        message = "Login failed ($code): $respBody";
+      if (resp.statusCode == 429) {
+        _showError("Too many failed attempts. Please log in again.");
+        return false;
       }
 
-      _showError(message);
+      // 400 — wrong code / expired / challenge missing
+      _showError(
+          resp.body.isNotEmpty ? resp.body : "Invalid verification code");
+      return false;
+    } catch (e) {
+      _showError("Network error during 2FA: $e");
+      return false;
     }
+  }
+
+  String _describeLoginError(int code, Uri uri, String respBody) {
+    if (code == 401 || code == 403) {
+      return "Access denied ($code). Endpoint: $uri\n"
+          "If this is /auth/login/email or /auth/login/phone, "
+          "verify it is whitelisted in your SecurityConfig.";
+    }
+    if (code == 404) return "Endpoint not found: $uri";
+    if (code == 400) {
+      return "Bad request ($code). Server rejected the request shape.";
+    }
+    if (code >= 500) return "Server error ($code). Please try again.";
+    return "Login failed ($code): $respBody";
   }
 
   void _showError(String msg) {
@@ -296,9 +319,7 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
     );
   }
 
-  // ============================================================
-  // ✅ Spinning Badge Logo
-  // ============================================================
+  // ---------- spinning logo ----------
   Widget _buildSpinningLogo() {
     const double badgeSize = 120;
     const double ringWidth = 4;
@@ -408,8 +429,6 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
                 ),
               ),
               const SizedBox(height: 40),
-
-              // ✅ Universal input
               TextField(
                 controller: identifierController,
                 keyboardType: TextInputType.emailAddress,
@@ -418,10 +437,8 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
                 decoration: InputDecoration(
                   hintText: 'Username, Email or Phone',
                   hintStyle: GoogleFonts.inter(color: Colors.grey.shade400),
-                  prefixIcon: Icon(
-                    Icons.person_outline,
-                    color: Colors.green.shade600,
-                  ),
+                  prefixIcon: Icon(Icons.person_outline,
+                      color: Colors.green.shade600),
                   filled: true,
                   fillColor: Colors.grey.shade50,
                   border: OutlineInputBorder(
@@ -429,13 +446,10 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
                     borderSide: BorderSide.none,
                   ),
                   contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 16,
-                  ),
+                      horizontal: 20, vertical: 16),
                 ),
               ),
               const SizedBox(height: 16),
-
               TextField(
                 controller: passwordController,
                 obscureText: !_isPasswordVisible,
@@ -445,10 +459,8 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
                 decoration: InputDecoration(
                   hintText: 'Enter your password',
                   hintStyle: GoogleFonts.inter(color: Colors.grey.shade400),
-                  prefixIcon: Icon(
-                    Icons.lock_outline,
-                    color: Colors.green.shade600,
-                  ),
+                  prefixIcon:
+                      Icon(Icons.lock_outline, color: Colors.green.shade600),
                   suffixIcon: IconButton(
                     icon: Icon(
                       _isPasswordVisible
@@ -456,11 +468,8 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
                           : Icons.visibility,
                       color: Colors.grey.shade600,
                     ),
-                    onPressed: () {
-                      setState(() {
-                        _isPasswordVisible = !_isPasswordVisible;
-                      });
-                    },
+                    onPressed: () => setState(
+                        () => _isPasswordVisible = !_isPasswordVisible),
                   ),
                   filled: true,
                   fillColor: Colors.grey.shade50,
@@ -469,13 +478,10 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
                     borderSide: BorderSide.none,
                   ),
                   contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 16,
-                  ),
+                      horizontal: 20, vertical: 16),
                 ),
               ),
               const SizedBox(height: 24),
-
               SizedBox(
                 width: double.infinity,
                 height: 56,
@@ -507,25 +513,19 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
                 ),
               ),
               const SizedBox(height: 16),
-
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Text(
-                    "Don't have an account? ",
-                    style: GoogleFonts.inter(color: Colors.grey.shade600),
-                  ),
+                  Text("Don't have an account? ",
+                      style: GoogleFonts.inter(color: Colors.grey.shade600)),
                   GestureDetector(
                     onTap: () async {
                       final result = await Navigator.push(
                         context,
                         MaterialPageRoute(
-                          builder: (_) => const RegistrationPage(),
-                        ),
+                            builder: (_) => const RegistrationPage()),
                       );
-                      if (result == true) {
-                        Navigator.pop(context, true);
-                      }
+                      if (result == true) Navigator.pop(context, true);
                     },
                     child: Text(
                       "Register",
@@ -541,6 +541,95 @@ class LogInState extends State<LogIn> with SingleTickerProviderStateMixin {
           ),
         ),
       ),
+    );
+  }
+}
+
+// ============================================================
+// 2FA dialog — shows channel + masked target, collects the code
+// ============================================================
+class TwoFactorDialog extends StatefulWidget {
+  final String challengeId;
+  final String channel; // "EMAIL" | "SMS"
+  final String target; // masked address shown to the user
+
+  const TwoFactorDialog({
+    super.key,
+    required this.challengeId,
+    required this.channel,
+    required this.target,
+  });
+
+  @override
+  State<TwoFactorDialog> createState() => _TwoFactorDialogState();
+}
+
+class _TwoFactorDialogState extends State<TwoFactorDialog> {
+  final TextEditingController _codeController = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final code = _codeController.text.trim();
+    if (code.length != 6 || int.tryParse(code) == null) {
+      setState(() => _error = "Enter the 6-digit code");
+      return;
+    }
+    Navigator.of(context).pop(code);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final via = widget.channel.toUpperCase() == "SMS" ? "SMS" : "email";
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: const Text("Two-Factor Verification"),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            "We sent a 6-digit code via $via to\n${widget.target}",
+            textAlign: TextAlign.center,
+            style: GoogleFonts.inter(fontSize: 14),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            "It expires in 5 minutes. Max 5 attempts.",
+            style: GoogleFonts.inter(fontSize: 12, color: Colors.grey.shade600),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _codeController,
+            keyboardType: TextInputType.number,
+            maxLength: 6,
+            autofocus: true,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 24, letterSpacing: 8),
+            decoration: InputDecoration(
+              counterText: "",
+              errorText: _error,
+              border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(null), // cancel
+          child: const Text("Cancel"),
+        ),
+        ElevatedButton(
+          onPressed: _submit,
+          child: const Text("Verify"),
+        ),
+      ],
     );
   }
 }
