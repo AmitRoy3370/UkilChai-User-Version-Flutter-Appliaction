@@ -1,4 +1,4 @@
-// RegistrationPage.dart - Register -> save contact -> login -> 2FA -> finish
+// RegistrationPage.dart - Register -> save contact -> login -> 2FA -> finish (with rollback on failure)
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -27,7 +27,8 @@ class _RegistrationPageState extends State<RegistrationPage> {
   final TextEditingController fullNameController = TextEditingController();
   final TextEditingController passwordController = TextEditingController();
   final TextEditingController googlePasswordController = TextEditingController();
-  final TextEditingController confirmGooglePasswordController = TextEditingController();
+  final TextEditingController confirmGooglePasswordController =
+      TextEditingController();
   final TextEditingController emailController = TextEditingController();
   final TextEditingController phoneController = TextEditingController();
   final TextEditingController locationTextController = TextEditingController();
@@ -37,6 +38,7 @@ class _RegistrationPageState extends State<RegistrationPage> {
   bool _showConfirmGooglePassword = false;
   Gender? _selectedGender;
   bool _isGoogleSignInLoading = false;
+  bool _isSubmitting = false;
 
   File? pickedImage;
   Uint8List? webImageBytes;
@@ -133,6 +135,27 @@ class _RegistrationPageState extends State<RegistrationPage> {
   }
 
   // ============================================================
+  // ROLLBACK
+  // ============================================================
+  Future<void> _rollbackRegistration(String userId, String token) async {
+    try {
+      final uri = Uri.parse(
+          "${baseURL.Urls().baseURL}user/delete/$userId?tryingToDelete=$userId");
+      final resp = await http.delete(
+        uri,
+        headers: {"Authorization": "Bearer $token"},
+      );
+      if (resp.statusCode == 200) {
+        print("🧹 Rolled back user $userId");
+      } else {
+        print("Rollback status ${resp.statusCode}: ${resp.body}");
+      }
+    } catch (e) {
+      print("Rollback failed: $e");
+    }
+  }
+
+  // ============================================================
   // 2FA verify
   // ============================================================
   Future<bool> _verify2FA(String challengeId, String otp) async {
@@ -172,10 +195,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
     );
   }
 
-  // ============================================================
-  // Login again after contact info saved → triggers OTP automatically
-  // Returns decoded login response or null
-  // ============================================================
   Future<Map<String, dynamic>?> _loginToTriggerOtp({
     required String userNameOrEmailOrPhone,
     required String password,
@@ -202,10 +221,55 @@ class _RegistrationPageState extends State<RegistrationPage> {
   }
 
   // ============================================================
+  // Save contact info (only send non-empty fields)
+  // ============================================================
+  Future<void> _saveContactInfo({
+    required String userId,
+    required String token,
+    String? email,
+    String? phone,
+  }) async {
+    // Build body with only the fields the user provided
+    final Map<String, dynamic> body = {"userId": userId};
+    final String trimmedEmail = (email ?? "").trim();
+    final String trimmedPhone = (phone ?? "").trim();
+
+    if (trimmedEmail.isNotEmpty) body["email"] = trimmedEmail;
+    if (trimmedPhone.isNotEmpty) body["phone"] = trimmedPhone;
+
+    // If neither is provided, don't create a contact record
+    if (body.length == 1) {
+      print("⚠️ No email or phone provided; skipping contact info add.");
+      return;
+    }
+
+    final url = Uri.parse(
+        "${baseURL.Urls().baseURL}user/contact-info/add?userId=$userId");
+    try {
+      final resp = await http.post(
+        url,
+        headers: {
+          "Authorization": "Bearer $token",
+          "Content-Type": "application/json",
+        },
+        body: jsonEncode(body),
+      );
+      print("contact-info add -> ${resp.statusCode} ${resp.body}");
+      if (resp.statusCode != 200 && resp.statusCode != 201) {
+        _showSnack("Failed to save contact info: ${resp.body}", Colors.red);
+      }
+    } catch (e) {
+      print("contact-info network error: $e");
+      _showSnack("Failed to save contact info: $e", Colors.red);
+    }
+  }
+
+  // ============================================================
   // REGISTRATION - REGULAR
   // ============================================================
   Future<void> _submitForm() async {
-    // ---- Validate BEFORE loader ----
+    if (_isSubmitting) return;
+
     if (fullNameController.text.isEmpty) {
       _showSnack("Please enter fullName");
       return;
@@ -227,6 +291,8 @@ class _RegistrationPageState extends State<RegistrationPage> {
       return;
     }
 
+    setState(() => _isSubmitting = true);
+
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -243,6 +309,9 @@ class _RegistrationPageState extends State<RegistrationPage> {
         ),
       ),
     );
+
+    String? registeredUserId;
+    String? registeredToken;
 
     try {
       // 1. Register
@@ -276,6 +345,8 @@ class _RegistrationPageState extends State<RegistrationPage> {
       final decoded = jsonDecode(responseBody);
       final String regToken = decoded["token"];
       final String userId = decoded["userId"];
+      registeredUserId = userId;
+      registeredToken = regToken;
 
       // 2. Add gender
       try {
@@ -287,27 +358,13 @@ class _RegistrationPageState extends State<RegistrationPage> {
         print('❌ Failed to add gender: $e');
       }
 
-      // 3. Add contact info (email and/or phone)
-      if (emailController.text.isNotEmpty || phoneController.text.isNotEmpty) {
-        final url = Uri.parse(
-            "${baseURL.Urls().baseURL}user/contact-info/add?userId=$userId");
-        await http.post(
-          url,
-          headers: {
-            "Authorization": "Bearer $regToken",
-            "Content-Type": "application/json",
-          },
-          body: jsonEncode({
-            "userId": userId,
-            "email": emailController.text.isNotEmpty
-                ? emailController.text.trim()
-                : null,
-            "phone": phoneController.text.isNotEmpty
-                ? phoneController.text.trim()
-                : null,
-          }),
-        );
-      }
+      // 3. Add contact info (only non-empty fields)
+      await _saveContactInfo(
+        userId: userId,
+        token: regToken,
+        email: emailController.text,
+        phone: phoneController.text,
+      );
 
       // 4. Add location
       if (locationTextController.text.isNotEmpty) {
@@ -327,17 +384,20 @@ class _RegistrationPageState extends State<RegistrationPage> {
         );
       }
 
-      // Close loader before 2FA dialog
       _closeLoading();
       await Future.delayed(const Duration(milliseconds: 200));
 
-      // 5. Call login again → backend finds contact info and sends OTP
+      // 5. Login again → backend finds contact info and sends OTP
       final loginDecoded = await _loginToTriggerOtp(
         userNameOrEmailOrPhone: nameController.text.trim(),
         password: passwordController.text.trim(),
       );
 
-      if (loginDecoded == null) return;
+      if (loginDecoded == null) {
+        _showSnack("Could not start 2FA. Registration rolled back.", Colors.red);
+        await _rollbackRegistration(userId, regToken);
+        return;
+      }
 
       final String token = loginDecoded["token"];
       final String loginUserId = loginDecoded["userId"];
@@ -346,7 +406,6 @@ class _RegistrationPageState extends State<RegistrationPage> {
       final String? channel = loginDecoded["channel"] as String?;
       final String? target = loginDecoded["target"] as String?;
 
-      // 6. If 2FA required → verify
       if (mfaRequired && challengeId != null) {
         final enteredCode = await _showTwoFactorDialog(
           challengeId: challengeId,
@@ -354,17 +413,19 @@ class _RegistrationPageState extends State<RegistrationPage> {
           target: target ?? "your registered contact",
         );
         if (enteredCode == null || enteredCode.isEmpty) {
-          _showSnack("2FA cancelled. Registration not completed.", Colors.red);
+          _showSnack("2FA cancelled. Registration rolled back.", Colors.red);
+          await _rollbackRegistration(userId, regToken);
           return;
         }
         final verified = await _verify2FA(challengeId, enteredCode);
         if (!verified) {
-          _showSnack("2FA failed. Please try again.", Colors.red);
+          _showSnack("2FA failed. Registration rolled back.", Colors.red);
+          await _rollbackRegistration(userId, regToken);
           return;
         }
       }
 
-      // 7. 2FA passed (or no contact info) → save token now
+      // 6. 2FA passed → save token
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString("jwt_token", token);
       await prefs.setString("userId", loginUserId);
@@ -383,8 +444,12 @@ class _RegistrationPageState extends State<RegistrationPage> {
       _navigateToHomePage();
     } catch (e) {
       _showSnack(e.toString(), Colors.red);
+      if (registeredUserId != null && registeredToken != null) {
+        await _rollbackRegistration(registeredUserId, registeredToken);
+      }
     } finally {
       _closeLoading();
+      if (mounted) setState(() => _isSubmitting = false);
     }
   }
 
@@ -506,30 +571,23 @@ class _RegistrationPageState extends State<RegistrationPage> {
     final String regToken = decoded["token"];
     final String userId = decoded["userId"];
 
-    // Save email as contact info
-    final url = Uri.parse(
-        "${baseURL.Urls().baseURL}user/contact-info/add?userId=$userId");
-    await http.post(
-      url,
-      headers: {
-        "Authorization": "Bearer $regToken",
-        "Content-Type": "application/json",
-      },
-      body: jsonEncode({
-        "userId": userId,
-        "email": email,
-        "phone": null,
-      }),
+    // Save email as contact info (only email — no phone)
+    await _saveContactInfo(
+      userId: userId,
+      token: regToken,
+      email: email,
+      phone: null,
     );
 
-    // Close loader is not used here (no loader shown for google), show snack
-    // Trigger login to send OTP
     final loginDecoded = await _loginToTriggerOtp(
       userNameOrEmailOrPhone: userName,
       password: googlePasswordController.text,
     );
 
-    if (loginDecoded == null) return false;
+    if (loginDecoded == null) {
+      await _rollbackRegistration(userId, regToken);
+      return false;
+    }
 
     final String token = loginDecoded["token"];
     final bool mfaRequired = loginDecoded["mfaRequired"] == true;
@@ -544,17 +602,18 @@ class _RegistrationPageState extends State<RegistrationPage> {
         target: target ?? "your registered contact",
       );
       if (enteredCode == null || enteredCode.isEmpty) {
-        _showSnack("2FA cancelled. Registration not completed.", Colors.red);
+        _showSnack("2FA cancelled. Registration rolled back.", Colors.red);
+        await _rollbackRegistration(userId, regToken);
         return false;
       }
       final verified = await _verify2FA(challengeId, enteredCode);
       if (!verified) {
-        _showSnack("2FA failed. Please try again.", Colors.red);
+        _showSnack("2FA failed. Registration rolled back.", Colors.red);
+        await _rollbackRegistration(userId, regToken);
         return false;
       }
     }
 
-    // Save token after 2FA
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString("jwt_token", token);
     await prefs.setString("userId", userId);
@@ -691,7 +750,7 @@ class _RegistrationPageState extends State<RegistrationPage> {
   }
 
   // ============================================================
-  // UI BUILDERS (unchanged visual structure)
+  // UI BUILDERS (unchanged)
   // ============================================================
   void _showGooglePasswordDialog() {
     showDialog(
@@ -720,8 +779,7 @@ class _RegistrationPageState extends State<RegistrationPage> {
                         style: TextStyle(
                             fontSize: 18, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 12),
-                    const Text(
-                        'Please set a password for your account.',
+                    const Text('Please set a password for your account.',
                         style: TextStyle(fontSize: 14)),
                     const SizedBox(height: 16),
                     TextField(
@@ -729,8 +787,8 @@ class _RegistrationPageState extends State<RegistrationPage> {
                       obscureText: !_showGooglePassword,
                       decoration: InputDecoration(
                         labelText: 'Password',
-                        prefixIcon: const Icon(Icons.lock_outline,
-                            color: Colors.blue),
+                        prefixIcon:
+                            const Icon(Icons.lock_outline, color: Colors.blue),
                         suffixIcon: IconButton(
                           icon: Icon(
                             _showGooglePassword
@@ -753,8 +811,8 @@ class _RegistrationPageState extends State<RegistrationPage> {
                       obscureText: !_showConfirmGooglePassword,
                       decoration: InputDecoration(
                         labelText: 'Confirm Password',
-                        prefixIcon: const Icon(Icons.lock_outline,
-                            color: Colors.blue),
+                        prefixIcon:
+                            const Icon(Icons.lock_outline, color: Colors.blue),
                         suffixIcon: IconButton(
                           icon: Icon(
                             _showConfirmGooglePassword
@@ -1179,7 +1237,8 @@ class _RegistrationPageState extends State<RegistrationPage> {
         elevation: 0,
       ),
       body: SingleChildScrollView(
-        padding: EdgeInsets.symmetric(horizontal: _horizontalPadding, vertical: 16),
+        padding:
+            EdgeInsets.symmetric(horizontal: _horizontalPadding, vertical: 16),
         child: Center(
           child: ConstrainedBox(
             constraints: BoxConstraints(maxWidth: _maxContentWidth),
@@ -1282,7 +1341,7 @@ class _RegistrationPageState extends State<RegistrationPage> {
                 SizedBox(
                   width: double.infinity,
                   child: ElevatedButton(
-                    onPressed: _submitForm,
+                    onPressed: _isSubmitting ? null : _submitForm,
                     style: ElevatedButton.styleFrom(
                       backgroundColor: Colors.blue,
                       foregroundColor: Colors.white,
@@ -1291,9 +1350,16 @@ class _RegistrationPageState extends State<RegistrationPage> {
                           borderRadius: BorderRadius.circular(16)),
                       elevation: 5,
                     ),
-                    child: const Text("Registration Complete",
-                        style: TextStyle(
-                            fontSize: 16, fontWeight: FontWeight.bold)),
+                    child: _isSubmitting
+                        ? const SizedBox(
+                            height: 22,
+                            width: 22,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Text("Registration Complete",
+                            style: TextStyle(
+                                fontSize: 16, fontWeight: FontWeight.bold)),
                   ),
                 ),
                 const SizedBox(height: 30),
