@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import '../AdvocatePages/AdvocateFilterPage.dart';
 import '../PostRelatedPages/post_feed_page.dart';
@@ -35,7 +36,6 @@ import 'NotificationPages/notification_service.dart';
 import 'PostRelatedPages/post_feed_page_home_page.dart';
 import 'ProfilePage/ProfileMenuPage.dart';
 import 'Utils/BaseURL.dart' as BASE_URL;
-import 'dart:async';
 import 'PageTransition.dart';
 import 'splash_screen.dart';
 import 'welcome_popup.dart';
@@ -105,32 +105,157 @@ class _MyHomePageState extends State<MyHomePage> {
   String? _directorId;
   String? _shareHolderId;
   bool _isOnline = false;
+  bool _isAdmin = false;
 
-  // ✅ Welcome Popup state — এই দুটো লাইন আগে ছিল না
+  // ✅ Welcome Popup state
   bool _hasCheckedWelcomePopup = false;
   static const String _welcomeShownKey = 'welcome_popup_shown';
+
+  // ============================================================
+  // ✅ TOKEN FRESHNESS & ADMIN VERIFICATION HELPERS
+  // ============================================================
+  bool _isJwtExpired(String token, {int skewSeconds = 30}) {
+    try {
+      final parts = token.split('.');
+      if (parts.length != 3) return true;
+
+      final normalized = base64Url.normalize(parts[1]);
+      final payloadJson = utf8.decode(base64Url.decode(normalized));
+      final payload = jsonDecode(payloadJson);
+      if (payload is! Map<String, dynamic>) return true;
+
+      final exp = payload['exp'];
+      if (exp == null) return false; // Non-expiring token format; defer to API
+
+      final expSeconds = exp is num ? exp.toInt() : int.tryParse(exp.toString());
+      if (expSeconds == null) return true;
+
+      final nowSeconds = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+      return nowSeconds >= (expSeconds - skewSeconds);
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<bool> _isUserAdmin(String userId, String token) async {
+    try {
+      final response = await http.get(
+        Uri.parse("${BASE_URL.Urls().baseURL}admin/by-user/$userId"),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      return response.statusCode == 200 || response.statusCode == 201;
+    } catch (e) {
+      if (kDebugMode) print('❌ Admin check error: $e');
+      return false;
+    }
+  }
+
+  Future<void> _forceLogout({String? message}) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('jwt_token');
+    await prefs.remove('userId');
+    await prefs.remove('directorId');
+    await prefs.remove('shareHolderId');
+
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+
+    if (!mounted) return;
+    setState(() {
+      _userId = null;
+      _userName = null;
+      _directorId = null;
+      _shareHolderId = null;
+      _isAdmin = false;
+      _isOnline = false;
+      _selectedIndex = 0;
+      bottomPages = [
+        HomePage(key: UniqueKey()),
+        PostFeedPage(key: UniqueKey()),
+        AdvocateHomePage(key: UniqueKey(), isShow: false),
+        DistrictSelectionPage(
+          preSelectedDistrict: "AllDistrict",
+          currentUserId: null,
+          currentUserName: null,
+        ),
+        LogIn(key: UniqueKey()),
+      ];
+    });
+
+    if (message != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    }
+  }
+
+  Future<bool> _verifySessionAndAdmin({
+    required String userId,
+    required String? token,
+  }) async {
+    if (userId.isEmpty || token == null || token.isEmpty) {
+      return false;
+    }
+
+    if (_isJwtExpired(token)) {
+      if (kDebugMode) print('⚠️ JWT token expired or malformed');
+      return false;
+    }
+
+    try {
+      final userResp = await http.get(
+        Uri.parse("${BASE_URL.Urls().baseURL}user/search?userId=$userId"),
+        headers: {
+          'content-type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      if (userResp.statusCode == 401 ||
+          userResp.statusCode == 403 ||
+          userResp.statusCode != 200) {
+        return false;
+      }
+
+      final adminOk = await _isUserAdmin(userId, token);
+      if (!adminOk) {
+        if (kDebugMode) print('⚠️ User $userId is not an admin');
+        return false;
+      }
+
+      return true;
+    } catch (e) {
+      if (kDebugMode) print('❌ Session verification error: $e');
+      return false;
+    }
+  }
 
   // Public method to refresh user data - can be called from anywhere
   Future<void> refreshUserData() async {
     print("Refreshing user data...");
     await _loadUserData();
-    print("Loaded userId: $_userId");
+    print("Loaded userId: $_userId, isAdmin: $_isAdmin");
     print("Loaded userName: $_userName");
 
-    // Check if user is logged out
     final prefs = await SharedPreferences.getInstance();
     final userId = prefs.getString('userId');
 
     if (!mounted) return;
 
     setState(() {
-      if (userId == null || userId.isEmpty) {
-        // User is logged out, show Login page
+      if (userId == null || userId.isEmpty || !_isAdmin) {
         _userId = null;
         _userName = null;
+        _isAdmin = false;
         _isOnline = false;
 
-        // Cancel heartbeat timer
         _heartbeatTimer?.cancel();
         _heartbeatTimer = null;
 
@@ -147,7 +272,6 @@ class _MyHomePageState extends State<MyHomePage> {
         ];
         _selectedIndex = 0;
       } else {
-        // User is logged in
         bottomPages = [
           HomePage(key: UniqueKey()),
           PostFeedPage(key: UniqueKey()),
@@ -168,28 +292,17 @@ class _MyHomePageState extends State<MyHomePage> {
     super.initState();
 
     if (widget.userId != null) {
-      setState(() {
-        _userId = widget.userId;
-      });
+      _userId = widget.userId;
     }
-
     if (widget.userName != null) {
-      setState(() {
-        _userName = widget.userName;
-      });
+      _userName = widget.userName;
     }
-
     if (widget.directorId != null) {
-      setState(() {
-        _directorId = widget.directorId;
-      });
+      _directorId = widget.directorId;
     }
-
     if (widget.shareHolderId != null) {
-      setState(() {
-        _shareHolderId = widget.shareHolderId;
-        print('Loaded shareHolderId :- $_shareHolderId');
-      });
+      _shareHolderId = widget.shareHolderId;
+      print('Loaded shareHolderId :- $_shareHolderId');
     }
 
     _initializeData();
@@ -198,10 +311,9 @@ class _MyHomePageState extends State<MyHomePage> {
   Future<void> _initializeData() async {
     final splashStart = DateTime.now();
 
-    // ✅ Timeout সহ parallel loading (hang হলে আটকে থাকবে না)
     await Future.wait([
       _loadUserData().timeout(
-        const Duration(seconds: 10),
+        const Duration(seconds: 12),
         onTimeout: () {
           if (kDebugMode) print('⚠️ _loadUserData timeout');
         },
@@ -214,14 +326,12 @@ class _MyHomePageState extends State<MyHomePage> {
       ),
     ]);
 
-    // ✅ Minimum 2 সেকেন্ড splash দেখানোর জন্য
     final elapsed = DateTime.now().difference(splashStart);
     const minDuration = Duration(seconds: 2);
     if (elapsed < minDuration) {
       await Future.delayed(minDuration - elapsed);
     }
 
-    // ✅ mounted check — widget tree এ এখনো আছে কিনা
     if (!mounted) return;
 
     setState(() {
@@ -239,19 +349,15 @@ class _MyHomePageState extends State<MyHomePage> {
       isLoading = false;
     });
 
-    if (_userId != null && _userId!.isNotEmpty) {
+    if (_userId != null && _userId!.isNotEmpty && _isAdmin) {
       _startPresence();
     }
 
-    // ✅ Main view render হওয়ার পরে Welcome Popup trigger
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _showWelcomePopupIfFirstTime();
     });
   }
 
-  // ============================================================
-  // ✅ WELCOME POPUP — প্রথমবার অ্যাপ খুললে দেখাবে
-  // ============================================================
   Future<void> _showWelcomePopupIfFirstTime() async {
     if (_hasCheckedWelcomePopup) return;
     _hasCheckedWelcomePopup = true;
@@ -261,18 +367,9 @@ class _MyHomePageState extends State<MyHomePage> {
     try {
       final prefs = await SharedPreferences.getInstance();
       final alreadyShown = prefs.getBool(_welcomeShownKey) ?? false;
-
-      // আগে দেখানো হয়ে থাকলে আর দেখাবো না
-      if (alreadyShown) {
-        if (kDebugMode) {
-          print('ℹ️ Welcome popup already shown before — skipping');
-        }
-        return;
-      }
-
+      if (alreadyShown) return;
       if (!mounted) return;
 
-      // ✅ Popup দেখান
       await showDialog(
         context: context,
         barrierDismissible: false,
@@ -290,14 +387,12 @@ class _MyHomePageState extends State<MyHomePage> {
         ),
       );
     } catch (e) {
-      if (kDebugMode) {
-        print('❌ Welcome popup error: $e');
-      }
+      if (kDebugMode) print('❌ Welcome popup error: $e');
     }
   }
 
   void _startPresence() {
-    if (_userId != null && _userId!.isNotEmpty) {
+    if (_userId != null && _userId!.isNotEmpty && _isAdmin) {
       final socketService = PresenceSocketService();
       socketService.connect(_userId!);
       _startHeartbeat(_userId!);
@@ -306,18 +401,24 @@ class _MyHomePageState extends State<MyHomePage> {
           _isOnline = true;
         });
       }
-      print('🟢 User is now ONLINE');
+      print('🟢 Admin is now ONLINE');
     }
   }
 
   void _startHeartbeat(String userId) {
+    _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(
       const Duration(seconds: 20),
       (timer) async {
         try {
+          final token = await AuthService.getToken();
+          if (token == null || token.isEmpty || _isJwtExpired(token)) {
+            await _forceLogout(message: "Session expired. Please log in again.");
+            return;
+          }
+
           final url = Uri.parse(
               "${BASE_URL.Urls().baseURL}user-active/heartbeat/$userId");
-          final token = await AuthService.getToken();
 
           final response = await http.put(
             url,
@@ -327,9 +428,9 @@ class _MyHomePageState extends State<MyHomePage> {
             },
           );
 
-          if (response.statusCode == 200) {
-            // Heartbeat successful
-          } else {
+          if (response.statusCode == 401 || response.statusCode == 403) {
+            await _forceLogout(message: "Session expired. Please log in again.");
+          } else if (response.statusCode != 200) {
             print("❌ Heartbeat failed: ${response.statusCode}");
           }
         } catch (e) {
@@ -342,59 +443,71 @@ class _MyHomePageState extends State<MyHomePage> {
   Future<void> _loadUserData() async {
     final prefs = await SharedPreferences.getInstance();
     final userId = prefs.getString('userId');
-    final token = prefs.getString('jwt_token');
+    final token = prefs.getString('jwt_token') ?? await AuthService.getToken();
     final directorId = prefs.getString('directorId');
     final shareHolderId = prefs.getString('shareHolderId');
 
-    print('Loading user data - userId: $userId');
-    print('Loading user data - directorId: $directorId');
-    print('Loading user data - shareHolderId: $shareHolderId');
-
-    if (userId != null && token != null && userId.isNotEmpty) {
-      try {
-        final response = await http.get(
-          Uri.parse("${BASE_URL.Urls().baseURL}user/search?userId=$userId"),
-          headers: {
-            'content-type': 'application/json',
-            'Authorization': 'Bearer $token',
-          },
+    if (userId == null || userId.isEmpty || token == null || token.isEmpty) {
+      await _forceLogout();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Don't find any user Info....")),
         );
-
-        if (response.statusCode == 200) {
-          final data = jsonDecode(response.body);
-          if (!mounted) return; // ✅ mounted check
-          setState(() {
-            _userId = userId;
-            _userName = (data['fullName'] ?? data['name']) ?? "User";
-            _shareHolderId = shareHolderId;
-            _directorId = directorId;
-          });
-          print('User loaded: $_userName');
-          print('Director ID: $_directorId');
-          print('Shareholder ID: $_shareHolderId');
-        }
-      } catch (e) {
-        print('Error loading user: $e');
       }
-    } else {
-      if (!mounted) return; // ✅ mounted check
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Don't find any user Info....")),
+      return;
+    }
+
+    final isValidAdmin = await _verifySessionAndAdmin(
+      userId: userId,
+      token: token,
+    );
+
+    if (!isValidAdmin) {
+      await _forceLogout(
+        message: "Session expired or account is not an admin. Logged out.",
+      );
+      return;
+    }
+
+    try {
+      final response = await http.get(
+        Uri.parse("${BASE_URL.Urls().baseURL}user/search?userId=$userId"),
+        headers: {
+          'content-type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
       );
 
-      setState(() {
-        _userId = null;
-        _userName = null;
-      });
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        if (!mounted) return;
+        setState(() {
+          _userId = userId;
+          _userName = (data['fullName'] ?? data['name']) ?? "Admin";
+          _shareHolderId = shareHolderId;
+          _directorId = directorId;
+          _isAdmin = true;
+        });
+      } else {
+        await _forceLogout(message: "Unable to verify user session.");
+      }
+    } catch (e) {
+      print('Error loading user: $e');
+      await _forceLogout(message: "Session check failed.");
     }
   }
 
   Future<void> _initializeNotification() async {
     final prefs = await SharedPreferences.getInstance();
     final myId = prefs.getString('userId');
+    final token = prefs.getString('jwt_token') ?? await AuthService.getToken();
 
-    if (myId != null && myId.isNotEmpty) {
-      if (!mounted) return; // ✅ mounted check
+    if (myId != null &&
+        myId.isNotEmpty &&
+        token != null &&
+        token.isNotEmpty &&
+        !_isJwtExpired(token)) {
+      if (!mounted) return;
       final notificationService =
           Provider.of<NotificationService>(context, listen: false);
       notificationService.setContext(context);
@@ -406,7 +519,6 @@ class _MyHomePageState extends State<MyHomePage> {
   Future<void> loadAllUser() async {
     if (!mounted) return;
     setState(() {
-      bottomPages = [];
       bottomPages = [
         HomePage(),
         PostFeedPage(),
@@ -427,16 +539,38 @@ class _MyHomePageState extends State<MyHomePage> {
     });
   }
 
-  // ✅ Helper method to check if user is logged in and navigate to login if not
-  Future<bool> _checkAndNavigateToLogin() async {
-    final token = await AuthService.getToken();
-    if (token == null || token.isEmpty) {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => const LogIn()),
-      );
+  Future<bool> _ensureValidAdminSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    final userId = prefs.getString('userId') ?? _userId;
+    final token = prefs.getString('jwt_token') ?? await AuthService.getToken();
+
+    if (userId == null || userId.isEmpty || token == null || token.isEmpty) {
+      await _forceLogout();
+      if (mounted) {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const LogIn()),
+        );
+        await refreshUserData();
+      }
       return false;
     }
+
+    final ok = await _verifySessionAndAdmin(userId: userId, token: token);
+    if (!ok) {
+      await _forceLogout(
+        message: "Token expired or you are not an admin. Please log in.",
+      );
+      if (mounted) {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const LogIn()),
+        );
+        await refreshUserData();
+      }
+      return false;
+    }
+
     return true;
   }
 
@@ -468,14 +602,8 @@ class _MyHomePageState extends State<MyHomePage> {
                   IconButton(
                     icon: const Icon(Icons.notifications, color: Colors.white),
                     onPressed: () async {
-                      final token = await AuthService.getToken();
-                      if (token == null) {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(builder: (_) => const LogIn()),
-                        );
-                        return;
-                      }
+                      final ok = await _ensureValidAdminSession();
+                      if (!ok || !mounted) return;
                       Navigator.push(
                         context,
                         MaterialPageRoute(
@@ -514,7 +642,7 @@ class _MyHomePageState extends State<MyHomePage> {
               );
             },
           ),
-          if (_userId != null)
+          if (_userId != null && _isAdmin)
             Padding(
               padding: const EdgeInsets.only(right: 20),
               child: GestureDetector(
@@ -526,48 +654,7 @@ class _MyHomePageState extends State<MyHomePage> {
                   );
 
                   if (result == true) {
-                    await _loadUserData();
-
-                    if (!mounted) return;
-
-                    setState(() {
-                      _userId = null;
-                      _userName = null;
-                      _isOnline = false;
-
-                      _heartbeatTimer?.cancel();
-                      _heartbeatTimer = null;
-
-                      bottomPages = [
-                        HomePage(),
-                        PostFeedPage(),
-                        AdvocateHomePage(),
-                        DistrictSelectionPage(
-                          preSelectedDistrict: "AllDistrict",
-                          currentUserId: _userId,
-                          currentUserName: _userName,
-                        ),
-                        const LogIn(),
-                        DirectorProfilePage(
-                            userId: _userId, directorId: _directorId),
-                        DirectorListPage(),
-                        ShareholderListPage(),
-                        ShareholderProfilePage(
-                            userId: _userId,
-                            shareholderId: _shareHolderId),
-                      ];
-                      isLoading = false;
-                      _selectedIndex = 0;
-                    });
-
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text("You have been logged out."),
-                          backgroundColor: Colors.orange,
-                        ),
-                      );
-                    }
+                    await _forceLogout(message: "You have been logged out.");
                   }
                 },
                 child: ProfileImageWidget(
@@ -618,47 +705,34 @@ class _MyHomePageState extends State<MyHomePage> {
                       title: "Chat",
                       index: 3,
                     ),
-                    
-                    // ✅ AI Chat Button
                     _buildModernDrawerItem(
-                      icon: Icons.smart_toy, 
+                      icon: Icons.smart_toy,
                       title: "AI Chat",
                       index: 15,
                     ),
-
-                    // ✅ NEW: Group Chat List Button added here
                     _buildModernDrawerItem(
-                      icon: Icons.group, 
+                      icon: Icons.group,
                       title: "Group Chats",
                       index: 16,
                     ),
-
                     const Divider(
                         color: Colors.white38, height: 20, thickness: 1),
-
-                    // ========== DIRECTOR SECTION ==========
                     if (_directorId != null && _directorId!.isNotEmpty)
                       _buildModernDrawerItem(
                         icon: Icons.person,
                         title: "Director Profile",
                         index: 6,
                       ),
-
                     const Divider(
                         color: Colors.white38, height: 20, thickness: 1),
-
-                    // ========== SHAREHOLDER SECTION ==========
                     if (_shareHolderId != null && _shareHolderId!.isNotEmpty)
                       _buildModernDrawerItem(
                         icon: Icons.person,
                         title: "Shareholder Profile",
                         index: 9,
                       ),
-
                     const Divider(
                         color: Colors.white38, height: 20, thickness: 1),
-
-                    // ========== LIST VIEWS ==========
                     _buildModernDrawerItem(
                       icon: Icons.people,
                       title: "All Directors",
@@ -669,11 +743,8 @@ class _MyHomePageState extends State<MyHomePage> {
                       title: "All Shareholders",
                       index: 8,
                     ),
-
                     const Divider(
                         color: Colors.white38, height: 20, thickness: 1),
-
-                    // ========== COMPANY SECTION ==========
                     _buildModernDrawerItem(
                       icon: Icons.business,
                       title: "Company Registration",
@@ -684,11 +755,8 @@ class _MyHomePageState extends State<MyHomePage> {
                       title: "My Companies",
                       index: 14,
                     ),
-
                     const Divider(
                         color: Colors.white38, height: 20, thickness: 1),
-
-                    // ========== ABOUT & TERMS ==========
                     _buildModernDrawerItem(
                       icon: Icons.info_outline,
                       title: "About Ukil",
@@ -699,14 +767,15 @@ class _MyHomePageState extends State<MyHomePage> {
                       title: "Terms & Privacy",
                       index: 12,
                     ),
-
                     const Divider(
                         color: Colors.white38, height: 20, thickness: 1),
-
-                    // ========== PROFILE / LOGIN ==========
                     _buildModernDrawerItem(
-                      icon: _userId != null ? Icons.person : Icons.login,
-                      title: _userId != null ? "Profile" : "LogIn",
+                      icon: (_userId != null && _isAdmin)
+                          ? Icons.person
+                          : Icons.login,
+                      title: (_userId != null && _isAdmin)
+                          ? "Profile"
+                          : "LogIn",
                       index: 4,
                     ),
                   ],
@@ -718,19 +787,18 @@ class _MyHomePageState extends State<MyHomePage> {
         ),
       ),
       body: isLoading
-          ? const SplashScreen() // ✅ এখানে SplashScreen ব্যবহার
-          : (_selectedIndex == 3 && _userId != null)
-              ? /*DistrictSelectionPage(
-                  preSelectedDistrict: "AllDistrict",
-                  currentUserId: _userId,
-                  currentUserName: _userName,
-                )*/
-                ChatListScreen(currentUserId: _userId ?? '', currentUserName: _userName ?? '')
+          ? const SplashScreen()
+          : (_selectedIndex == 3 && _userId != null && _isAdmin)
+              ? ChatListScreen(
+                  currentUserId: _userId ?? '',
+                  currentUserName: _userName ?? '',
+                )
               : bottomPages[_selectedIndex],
     );
   }
 
   Widget _buildModernDrawerHeader() {
+    final isAuthenticatedAdmin = _userId != null && _isAdmin;
     return Container(
       padding: const EdgeInsets.fromLTRB(20, 40, 20, 20),
       child: Column(
@@ -752,7 +820,7 @@ class _MyHomePageState extends State<MyHomePage> {
                 radius: 50,
                 backgroundColor: Colors.white,
                 child: ClipOval(
-                  child: _userId != null
+                  child: isAuthenticatedAdmin
                       ? ProfileAvatar(key: ValueKey(_userId))
                       : const Icon(Icons.person,
                           size: 50, color: Colors.green),
@@ -762,7 +830,7 @@ class _MyHomePageState extends State<MyHomePage> {
           ),
           const SizedBox(height: 16),
           Text(
-            _userName ?? "Invited Guest",
+            isAuthenticatedAdmin ? (_userName ?? "Admin") : "Invited Guest",
             style: const TextStyle(
               color: Colors.white,
               fontSize: 20,
@@ -777,7 +845,7 @@ class _MyHomePageState extends State<MyHomePage> {
               borderRadius: BorderRadius.circular(20),
             ),
             child: Text(
-              _userId != null ? "Online" : "Offline",
+              isAuthenticatedAdmin ? "Online" : "Offline",
               style: const TextStyle(
                 color: Colors.white,
                 fontSize: 12,
@@ -803,7 +871,7 @@ class _MyHomePageState extends State<MyHomePage> {
         index == 13 ||
         index == 14 ||
         index == 15 ||
-        index == 16); // Added 16 (Group Chat) here so it doesn't highlight incorrectly
+        index == 16);
     final isSelected = isSpecialPage ? false : (_selectedIndex == index);
 
     return AnimatedContainer(
@@ -870,36 +938,6 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   void _onItemTapped(int newIndex) async {
-    // ✅ Handle Group Chat (index 16)
-    if (newIndex == 16) {
-      Navigator.pop(context);
-      
-      final token = await AuthService.getToken();
-      if (token == null) {
-        if (!mounted) return;
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-        }
-        return;
-      }
-
-      if (!mounted) return;
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (context) => const GroupChatListScreen(),
-        ),
-      );
-      return;
-    }
-
-    // ✅ Handle AI Chat (index 15)
     if (newIndex == 15) {
       Navigator.pop(context);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -912,7 +950,6 @@ class _MyHomePageState extends State<MyHomePage> {
       return;
     }
 
-    // ✅ Handle About Ukil (index 11)
     if (newIndex == 11) {
       Navigator.pop(context);
       await NavigationHelper.push(
@@ -924,7 +961,6 @@ class _MyHomePageState extends State<MyHomePage> {
       return;
     }
 
-    // ✅ Handle Terms & Privacy (index 12)
     if (newIndex == 12) {
       Navigator.pop(context);
       await NavigationHelper.push(
@@ -936,119 +972,53 @@ class _MyHomePageState extends State<MyHomePage> {
       return;
     }
 
-    // ✅ Handle Company Registration (index 13)
+    if (newIndex == 4) {
+      Navigator.pop(context);
+      final ok = await _ensureValidAdminSession();
+      if (!ok || !mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => ProfileMenuPage(userId: _userId)),
+      );
+      await refreshUserData();
+      return;
+    }
+
+    final ok = await _ensureValidAdminSession();
+    if (!ok || !mounted) return;
+
+    Navigator.pop(context);
+
+    if (newIndex == 16) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (context) => const GroupChatListScreen()),
+      );
+      return;
+    }
+
     if (newIndex == 13) {
-      Navigator.pop(context);
-
-      final token = await AuthService.getToken();
-      if (token == null) {
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-        }
-        return;
-      }
-
-      final prefs = await SharedPreferences.getInstance();
-      final userId = prefs.getString('userId');
-
-      if (userId == null || userId.isEmpty) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Please login first'),
-            backgroundColor: Colors.orange,
-          ),
-        );
-        return;
-      }
-
-      if (!mounted) return;
       Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (context) => CompanyRegistrationScreen(
-            userId: userId,
-          ),
+          builder: (context) => CompanyRegistrationScreen(userId: _userId!),
         ),
       );
       return;
     }
 
-    // ✅ Handle My Companies (index 14)
     if (newIndex == 14) {
-      Navigator.pop(context);
-
-      final token = await AuthService.getToken();
-      if (token == null) {
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-        }
-        return;
-      }
-
-      final prefs = await SharedPreferences.getInstance();
-      final userId = prefs.getString('userId');
-
-      if (userId == null || userId.isEmpty) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Please login first'),
-            backgroundColor: Colors.orange,
-          ),
-        );
-        return;
-      }
-
-      if (!mounted) return;
       Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (context) => const MyCompanyPage(),
-        ),
+        MaterialPageRoute(builder: (context) => const MyCompanyPage()),
       );
       return;
     }
 
-    // ✅ Handle Director Profile (index 6)
     if (newIndex == 6) {
-      Navigator.pop(context);
-
-      final token = await AuthService.getToken();
-      if (token == null) {
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-        }
-        return;
-      }
-
-      print('directorId :- $_directorId');
-
       final prefs = await SharedPreferences.getInstance();
-      final storedDirectorId = prefs.getString('directorId');
-      final directorIdToUse = _directorId ?? storedDirectorId;
-
+      final directorIdToUse = _directorId ?? prefs.getString('directorId');
       if (directorIdToUse != null && directorIdToUse.isNotEmpty) {
-        print('Navigating to Director Profile with ID: $directorIdToUse');
-        if (!mounted) return;
         Navigator.push(
           context,
           MaterialPageRoute(
@@ -1059,108 +1029,38 @@ class _MyHomePageState extends State<MyHomePage> {
           ),
         );
       } else {
-        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
                 'You are not registered as a director. Please register first.'),
             backgroundColor: Colors.orange,
-            duration: Duration(seconds: 3),
-          ),
-        );
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => const LogIn(),
           ),
         );
       }
       return;
     }
 
-    // ✅ Handle All Directors (index 7)
     if (newIndex == 7) {
-      Navigator.pop(context);
-
-      final token = await AuthService.getToken();
-      if (token == null) {
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-        }
-        return;
-      }
-
-      if (!mounted) return;
       Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (context) => const DirectorListPage(),
-        ),
+        MaterialPageRoute(builder: (context) => const DirectorListPage()),
       );
       return;
     }
 
-    // ✅ Handle All Shareholders (index 8)
     if (newIndex == 8) {
-      Navigator.pop(context);
-
-      final token = await AuthService.getToken();
-      if (token == null) {
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-        }
-        return;
-      }
-
-      if (!mounted) return;
       Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (context) => const ShareholderListPage(),
-        ),
+        MaterialPageRoute(builder: (context) => const ShareholderListPage()),
       );
       return;
     }
 
-    // ✅ Handle Shareholder Profile (index 9)
     if (newIndex == 9) {
-      Navigator.pop(context);
-
-      final token = await AuthService.getToken();
-      if (token == null) {
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-        }
-        return;
-      }
-
-      print('shareHolderId :- $_shareHolderId');
-
       final prefs = await SharedPreferences.getInstance();
-      final storedShareHolderId = prefs.getString('shareHolderId');
-      final shareHolderIdToUse = _shareHolderId ?? storedShareHolderId;
-
+      final shareHolderIdToUse =
+          _shareHolderId ?? prefs.getString('shareHolderId');
       if (shareHolderIdToUse != null && shareHolderIdToUse.isNotEmpty) {
-        print('Navigating to Shareholder Profile with ID: $shareHolderIdToUse');
-        if (!mounted) return;
         Navigator.push(
           context,
           MaterialPageRoute(
@@ -1171,80 +1071,21 @@ class _MyHomePageState extends State<MyHomePage> {
           ),
         );
       } else {
-        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
                 'You are not registered as a shareholder. Please register first.'),
             backgroundColor: Colors.orange,
-            duration: Duration(seconds: 3),
-          ),
-        );
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => const LogIn(),
           ),
         );
       }
       return;
     }
 
-    // ✅ Handle Login/Profile (index 4)
-    if (newIndex == 4) {
-      final token = await AuthService.getToken();
-      if (token == null) {
-        if (!mounted) return;
-        Navigator.push(
-            context, MaterialPageRoute(builder: (_) => const LogIn()));
-        return;
-      }
-
-      Navigator.pop(context);
-
-      if (_userId != null && _userId!.isNotEmpty) {
-        await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => ProfileMenuPage(userId: _userId)),
-        );
-        await refreshUserData();
-      } else {
-        final result = await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const LogIn()),
-        );
-
-        if (result == true && mounted) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          await refreshUserData();
-          setState(() {});
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text("Welcome! You have successfully logged in."),
-              backgroundColor: Colors.green,
-            ),
-          );
-        }
-      }
-      return;
+    if (newIndex >= 0 && newIndex < bottomPages.length) {
+      setState(() {
+        _selectedIndex = newIndex;
+      });
     }
-
-    // ✅ For main tab navigation (indices 0, 1, 2, 3)
-    final token = await AuthService.getToken();
-    if (token == null) {
-      if (!mounted) return;
-      Navigator.pop(context);
-      Navigator.push(
-          context, MaterialPageRoute(builder: (_) => const LogIn()));
-      return;
-    } else {
-      if (newIndex >= 0 && newIndex < bottomPages.length) {
-        setState(() {
-          _selectedIndex = newIndex;
-        });
-      }
-    }
-
-    Navigator.pop(context);
   }
 }
