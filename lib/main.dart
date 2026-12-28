@@ -224,11 +224,11 @@ class _MyHomePageState extends State<MyHomePage> {
         return false;
       }
 
-      final adminOk = await _isUserAdmin(userId, token);
+      /*final adminOk = await _isUserAdmin(userId, token);
       if (!adminOk) {
         if (kDebugMode) print('⚠️ User $userId is not an admin');
         return false;
-      }
+      }*/
 
       return true;
     } catch (e) {
