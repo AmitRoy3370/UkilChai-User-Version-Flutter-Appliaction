@@ -44,6 +44,12 @@ class _UpdateProfileState extends State<UpdateProfile> {
   bool loading = true;
   bool isUpdating = false;
 
+  // Snapshot of the currently-persisted contact info — used both to
+  // decide whether 2FA is needed AND to roll back if verification fails.
+  String _originalEmail = "";
+  String _originalPhone = "";
+  String? _originalContactInfoId;
+
   final UserGenderService _userGenderService = UserGenderService();
 
   final FocusNode _oldNameFocus = FocusNode();
@@ -70,7 +76,6 @@ class _UpdateProfileState extends State<UpdateProfile> {
     fullNameController.dispose();
     oldNameController.dispose();
     passwordController.dispose();
-    oldPasswordController.dispose();
     emailController.dispose();
     phoneController.dispose();
     locationTextController.dispose();
@@ -134,7 +139,7 @@ class _UpdateProfileState extends State<UpdateProfile> {
 
     try {
       final uri = Uri.parse(
-        'https://photon.komoot.io/api/?q=${Uri.encodeComponent(query)}&limit=50',
+        'https://photon.komoot.io/api/?q=${Uri.encodeComponent(query)}&limit=50&countrycode=BD',
       );
       final response = await http.get(
         uri,
@@ -373,6 +378,14 @@ class _UpdateProfileState extends State<UpdateProfile> {
         emailController.text = userContactInfoResponseData["email"] ?? "";
         phoneController.text = userContactInfoResponseData["phone"] ?? "";
       });
+      _originalEmail = (userContactInfoResponseData["email"] ?? "").toString();
+      _originalPhone = (userContactInfoResponseData["phone"] ?? "").toString();
+      _originalContactInfoId = userContactInfoResponseData["id"]?.toString();
+    } else {
+      // No existing contact info yet → originals stay empty, id null.
+      _originalEmail = "";
+      _originalPhone = "";
+      _originalContactInfoId = null;
     }
   }
 
@@ -426,40 +439,353 @@ class _UpdateProfileState extends State<UpdateProfile> {
     );
   }
 
+  // ============================================================
+  // STEP 1 — LOGIN 2FA (OTP #1)
+  // ============================================================
+  Future<Map<String, dynamic>> _loginWith2FA(
+      String userName, String password) async {
+    final logInUri = Uri.parse("${baseURL.Urls().baseURL}auth/login");
+    http.Response logInResponse;
+    try {
+      logInResponse = await http.post(
+        logInUri,
+        headers: {"Content-Type": "application/json"},
+        body: jsonEncode({
+          "userName": userName.trim(),
+          "password": password.trim(),
+        }),
+      );
+    } catch (e) {
+      _showSnackBar("Network error during login: $e", Colors.red);
+      return {"verified": false};
+    }
+
+    debugPrint("login -> ${logInResponse.statusCode} ${logInResponse.body}");
+
+    if (logInResponse.statusCode != 200) {
+      _showSnackBar("Invalid credential", Colors.red);
+      return {"verified": false};
+    }
+
+    Map<String, dynamic> decoded;
+    try {
+      decoded = jsonDecode(logInResponse.body) as Map<String, dynamic>;
+    } catch (_) {
+      _showSnackBar("Malformed server response", Colors.red);
+      return {"verified": false};
+    }
+
+    final String? token = decoded["token"] as String?;
+    final String? userId = decoded["userId"] as String?;
+
+    if (token == null || userId == null) {
+      _showSnackBar(
+          "Server did not return a session. Cannot continue.", Colors.red);
+      return {"verified": false};
+    }
+
+    final bool mfaRequired = decoded["mfaRequired"] == true;
+    final String? challengeId = decoded["challengeId"] as String?;
+    final String? channel = decoded["channel"] as String?;
+    final String? target = decoded["target"] as String?;
+
+    if (!mfaRequired) {
+      return {"verified": true, "token": token, "userId": userId};
+    }
+
+    if (challengeId == null || challengeId.isEmpty) {
+      _showSnackBar(
+          "Server said 2FA is required but returned no challenge.", Colors.red);
+      return {"verified": false};
+    }
+
+    if (!mounted) return {"verified": false};
+
+    setState(() => isUpdating = false);
+
+    final String? enteredCode = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      useRootNavigator: true,
+      builder: (_) => LoginTwoFactorDialog(
+        challengeId: challengeId,
+        channel: channel ?? "EMAIL",
+        target: target ?? "your registered contact",
+      ),
+    );
+
+    debugPrint("login 2FA dialog returned: $enteredCode");
+
+    setState(() => isUpdating = true);
+
+    if (enteredCode == null || enteredCode.isEmpty) {
+      _showSnackBar("Login 2FA cancelled. You are not logged in.", Colors.orange);
+      return {"verified": false};
+    }
+
+    final bool ok = await _verify2FACode(challengeId, enteredCode);
+    if (!ok) return {"verified": false};
+
+    return {"verified": true, "token": token, "userId": userId};
+  }
+
+  // ============================================================
+  // Verify a challenge via /auth/2fa/verify
+  // ============================================================
+  Future<bool> _verify2FACode(String challengeId, String otp) async {
+    final uri = Uri.parse("${baseURL.Urls().baseURL}auth/2fa/verify");
+    try {
+      final resp = await http.post(
+        uri,
+        headers: {"Content-Type": "application/json"},
+        body: jsonEncode({"challengeId": challengeId, "otp": otp}),
+      );
+
+      debugPrint("2FA verify -> ${resp.statusCode} ${resp.body}");
+
+      if (resp.statusCode == 200) return true;
+
+      if (resp.statusCode == 429) {
+        _showSnackBar(
+            "Too many failed attempts. Please try again later.", Colors.red);
+        return false;
+      }
+
+      _showSnackBar(
+        resp.body.isNotEmpty ? resp.body : "Invalid verification code",
+        Colors.red,
+      );
+      return false;
+    } catch (e) {
+      _showSnackBar("Network error during verification: $e", Colors.red);
+      return false;
+    }
+  }
+
+  // ============================================================
+  // STEP 2 — after the server writes contact info, it sends OTP#2
+  // and (per the updated backend) should return challengeId in the
+  // response body. This shows the dialog and verifies it.
+  //
+  // Returns: true  → verified, keep the new contact info
+  //          false → failed/cancelled → caller must rollback
+  // ============================================================
+  Future<bool> _verifyContactInfoOtp(Map<String, dynamic> responseBody) async {
+    final String? challengeId = responseBody["challengeId"]?.toString();
+    final String channel = (responseBody["channel"] ?? "EMAIL").toString();
+    final String target = (responseBody["target"] ??
+            responseBody["email"] ??
+            responseBody["phone"] ??
+            "your new contact")
+        .toString();
+
+    if (challengeId == null || challengeId.isEmpty) {
+      // Backend did not return a challenge — cannot verify.
+      _showSnackBar(
+        "Server did not return a challenge for the new email. "
+        "Cannot verify — contact info was rolled back.",
+        Colors.red,
+      );
+      return false;
+    }
+
+    if (!mounted) return false;
+
+    setState(() => isUpdating = false);
+
+    final String? enteredCode = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      useRootNavigator: true,
+      builder: (_) => channel.toUpperCase() == "SMS"
+          ? LoginTwoFactorDialog(
+              challengeId: challengeId,
+              channel: "SMS",
+              target: target,
+            )
+          : Email2FADialog(
+              challengeId: challengeId,
+              target: target,
+            ),
+    );
+
+    debugPrint("contact-info 2FA dialog returned: $enteredCode");
+
+    setState(() => isUpdating = true);
+
+    if (enteredCode == null || enteredCode.isEmpty) {
+      return false;
+    }
+
+    return await _verify2FACode(challengeId, enteredCode);
+  }
+
+  // ============================================================
+  // ROLLBACK — undo the contact-info change on verification failure
+  // ============================================================
+  Future<void> _rollbackContactInfo(String userId, String token) async {
+    try {
+      // Case A: no previous contact info existed → the row we just added
+      // must be deleted.
+      if (_originalContactInfoId == null ||
+          (_originalEmail.isEmpty && _originalPhone.isEmpty)) {
+        // Find the freshly-added row so we can delete it by id.
+        final lookup = await http.get(
+          Uri.parse(
+              "${baseURL.Urls().baseURL}user/contact-info/user?userId=$userId"),
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer $token",
+          },
+        );
+        if (lookup.statusCode == 200) {
+          final info = jsonDecode(lookup.body);
+          final newId = info["id"]?.toString();
+          if (newId != null && newId.isNotEmpty) {
+            await http.delete(
+              Uri.parse(
+                  "${baseURL.Urls().baseURL}user/contact-info/delete?userId=$userId&contactInfoId=$newId"),
+              headers: {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer $token",
+              },
+            );
+          }
+        }
+        _showSnackBar("New contact info removed (verification failed).",
+            Colors.orange);
+        return;
+      }
+
+      // Case B: an old contact info existed → restore its original values.
+      final updateUri = Uri.parse(
+          "${baseURL.Urls().baseURL}user/contact-info/update?userId=$userId&contactInfoId=$_originalContactInfoId");
+      final restore = await http.put(
+        updateUri,
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer $token",
+        },
+        body: jsonEncode({
+          "userId": userId,
+          "email": _originalEmail.isNotEmpty ? _originalEmail : null,
+          "phone": _originalPhone.isNotEmpty ? _originalPhone : null,
+        }),
+      );
+
+      debugPrint("rollback -> ${restore.statusCode} ${restore.body}");
+      _showSnackBar("Old contact info restored (verification failed).",
+          Colors.orange);
+    } catch (e) {
+      _showSnackBar("Rollback failed: $e", Colors.red);
+    }
+  }
+
+  // ============================================================
+  // Contact-info write helpers — return the parsed JSON body so we
+  // can read challengeId from it.
+  // ============================================================
+  Future<Map<String, dynamic>?> _updateContactInfo(
+      String userId, String token) async {
+    final contactInfoUri = Uri.parse(
+        "${baseURL.Urls().baseURL}user/contact-info/user?userId=$userId");
+    final response = await http.get(
+      contactInfoUri,
+      headers: {
+        "Authorization": "Bearer $token",
+        "Content-Type": "application/json",
+      },
+    );
+
+    if (response.statusCode != 200) return null;
+
+    final data = jsonDecode(response.body);
+    String contactInfoId = data["id"];
+    final updateUri = Uri.parse(
+        "${baseURL.Urls().baseURL}user/contact-info/update?userId=$userId&contactInfoId=$contactInfoId");
+    final putResp = await http.put(
+      updateUri,
+      headers: {
+        "Authorization": "Bearer $token",
+        "Content-Type": "application/json",
+      },
+      body: jsonEncode({
+        "userId": userId,
+        "email":
+            emailController.text.isNotEmpty ? emailController.text.trim() : null,
+        "phone":
+            phoneController.text.isNotEmpty ? phoneController.text.trim() : null,
+      }),
+    );
+
+    debugPrint("contact-info update -> ${putResp.statusCode} ${putResp.body}");
+
+    if (putResp.statusCode != 200 && putResp.statusCode != 201) return null;
+
+    try {
+      return jsonDecode(putResp.body) as Map<String, dynamic>;
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  Future<Map<String, dynamic>?> _addContactInfo(
+      String userId, String token) async {
+    final url = Uri.parse(
+        "${baseURL.Urls().baseURL}user/contact-info/add?userId=$userId");
+
+    final postResp = await http.post(
+      url,
+      headers: {
+        "Authorization": "Bearer $token",
+        "Content-Type": "application/json",
+      },
+      body: jsonEncode({
+        "userId": userId,
+        "email":
+            emailController.text.isNotEmpty ? emailController.text.trim() : null,
+        "phone":
+            phoneController.text.isNotEmpty ? phoneController.text.trim() : null,
+      }),
+    );
+
+    debugPrint("contact-info add -> ${postResp.statusCode} ${postResp.body}");
+
+    if (postResp.statusCode != 200 && postResp.statusCode != 201) return null;
+
+    try {
+      return jsonDecode(postResp.body) as Map<String, dynamic>;
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
   Future<void> _submitForm() async {
     if (!_validateForm()) return;
 
     setState(() => isUpdating = true);
 
     try {
-      final logInUri = Uri.parse("${baseURL.Urls().baseURL}auth/login");
-      final logInResponse = await http.post(
-        logInUri,
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          "userName": oldNameController.text.trim(),
-          "password": oldPasswordController.text.trim(),
-        }),
+      // -------- STEP 1: login + login 2FA (OTP #1) --------
+      final loginResult = await _loginWith2FA(
+        oldNameController.text,
+        oldPasswordController.text,
       );
 
-      if (logInResponse.statusCode != 200) {
-        _showSnackBar("Invalid credential", Colors.red);
-        setState(() => isUpdating = false);
+      if (loginResult["verified"] != true) {
         return;
       }
 
-      final decoded = jsonDecode(logInResponse.body);
-      String? token = decoded["token"];
-      String? userId = decoded["userId"];
+      final String token = loginResult["token"] as String;
+      final String userId = loginResult["userId"] as String;
 
-      // ============ UPDATE GENDER ============
-      await _updateGender(userId!, token!);
+      // -------- STEP 2: user/update (name, fullName, password, image) ----
+      await _updateGender(userId, token);
 
       final uri = Uri.parse("${baseURL.Urls().baseURL}user/update/$userId");
       var request = http.MultipartRequest("PUT", uri);
       request.headers['Authorization'] = 'Bearer $token';
 
-      // If new username is empty, use old username
       final newUserName = nameController.text.trim().isEmpty
           ? oldNameController.text.trim()
           : nameController.text.trim();
@@ -508,111 +834,85 @@ class _UpdateProfileState extends State<UpdateProfile> {
       final response = await request.send();
       final responseBody = await response.stream.bytesToString();
 
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        if (emailController.text.isNotEmpty ||
-            phoneController.text.isNotEmpty) {
-          final oldContactInfoResponse = await http.get(
-            Uri.parse(
-                "${baseURL.Urls().baseURL}user/contact-info/user?userId=$userId"),
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": "Bearer $token",
-            },
-          );
-
-          if (oldContactInfoResponse.statusCode == 200) {
-            await _updateContactInfo(userId!, token!);
-          } else {
-            String contactInfoUri =
-                "${baseURL.Urls().baseURL}user/contact-info/add?userId=$userId";
-            final url = Uri.parse(contactInfoUri);
-
-            if (emailController.text.isNotEmpty ||
-                phoneController.text.isNotEmpty) {
-              final responseForContactInfo = await http.post(
-                url,
-                headers: {
-                  "Authorization": "Bearer $token",
-                  "Content-Type": "application/json",
-                },
-                body: jsonEncode({
-                  "userId": userId,
-                  "email": emailController.text.isNotEmpty
-                      ? emailController.text.trim()
-                      : null,
-                  "phone": phoneController.text.isNotEmpty
-                      ? phoneController.text.trim()
-                      : null,
-                }),
-              );
-
-              if (responseForContactInfo.statusCode == 200 ||
-                  responseForContactInfo.statusCode == 201) {
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                        content: Text("Your contact Info added successfully...")),
-                  );
-                }
-              } else {
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                        content: Text("Your contact Info not added...")),
-                  );
-                }
-              }
-            }
-          }
-        } else {
-          final oldContactInfoResponse = await http.get(
-            Uri.parse(
-                "${baseURL.Urls().baseURL}user/contact-info/user?userId=$userId"),
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": "Bearer $token",
-            },
-          );
-
-          if (oldContactInfoResponse.statusCode == 200) {
-            final deleteContactInfoResponse = await http.delete(
-              Uri.parse(
-                  "${baseURL.Urls().baseURL}user/contact-info/delete?userId=$userId&contactInfoId=${jsonDecode(oldContactInfoResponse.body)["id"]}"),
-              headers: {
-                "Content-Type": "application/json",
-                "Authorization": "Bearer $token",
-              },
-            );
-
-            if (deleteContactInfoResponse.statusCode == 200) {
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text("Old contact info is removed🎉"),
-                    backgroundColor: Colors.green,
-                  ),
-                );
-              }
-            }
-          }
-        }
-
-        await _updateLocationInfo(userId!, token!);
-
-        _showSnackBar("Profile updated successfully 🎉", Colors.green);
-
-        Future.delayed(const Duration(seconds: 2), () {
-          if (mounted) {
-            Navigator.pushReplacement(
-              context,
-              MaterialPageRoute(builder: (context) => const SeeMyProfile()),
-            );
-          }
-        });
-      } else {
+      if (response.statusCode != 200 && response.statusCode != 201) {
         _showSnackBar(
             (response.statusCode.toString() + ": " + responseBody), Colors.red);
+        return;
       }
+
+      // -------- STEP 3: contact-info write (server sends OTP #2) --------
+      // Note: the user contact-info change may or may not be necessary
+      // depending on whether email/phone were edited. We write it, then
+      // verify the OTP that the server just sent.
+      Map<String, dynamic>? contactResponse;
+      bool contactChanged = false;
+
+      final desiredEmail = emailController.text.trim();
+      final desiredPhone = phoneController.text.trim();
+      final emailChanged =
+          desiredEmail.toLowerCase() != _originalEmail.toLowerCase();
+      final phoneChanged = desiredPhone != _originalPhone;
+
+      if (desiredEmail.isNotEmpty || desiredPhone.isNotEmpty) {
+        if (_originalContactInfoId != null &&
+            (_originalEmail.isNotEmpty || _originalPhone.isNotEmpty)) {
+          contactResponse = await _updateContactInfo(userId, token);
+          contactChanged = true;
+        } else {
+          contactResponse = await _addContactInfo(userId, token);
+          contactChanged = true;
+        }
+      }
+
+      // -------- STEP 4: if contact-info changed, verify the OTP --------
+      if (contactChanged) {
+        if (contactResponse == null) {
+          _showSnackBar(
+              "Failed to save contact info. Please try again.", Colors.red);
+          return;
+        }
+
+        // Only need 2FA when the email or phone actually changed.
+        if (emailChanged || phoneChanged) {
+          final bool verified =
+              await _verifyContactInfoOtp(contactResponse);
+          if (!verified) {
+            // ROLLBACK the contact-info change.
+            await _rollbackContactInfo(userId, token);
+            return;
+          }
+        }
+      } else if (emailController.text.isEmpty &&
+          phoneController.text.isEmpty) {
+        // User cleared both — remove any existing contact info.
+        if (_originalContactInfoId != null) {
+          await http.delete(
+            Uri.parse(
+                "${baseURL.Urls().baseURL}user/contact-info/delete?userId=$userId&contactInfoId=$_originalContactInfoId"),
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer $token",
+            },
+          );
+        }
+      }
+
+      // -------- STEP 5: location + finish --------
+      await _updateLocationInfo(userId, token);
+
+      _originalEmail = emailController.text.trim();
+      _originalPhone = phoneController.text.trim();
+
+      _showSnackBar("Profile updated successfully 🎉", Colors.green);
+
+      Future.delayed(const Duration(seconds: 2), () {
+        if (mounted) {
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(builder: (context) => const SeeMyProfile()),
+          );
+        }
+      });
     } catch (e) {
       _showSnackBar("Have an error: $e", Colors.red);
     } finally {
@@ -624,9 +924,13 @@ class _UpdateProfileState extends State<UpdateProfile> {
     if (_selectedGender == null) return;
 
     try {
-      final existingGender = await _userGenderService.findByUserId(userId);
+      var existingGender = null;
 
-      if (existingGender.id != null && existingGender.id!.isNotEmpty) {
+      try {
+        existingGender = await _userGenderService.findByUserId(userId);
+      } catch (e) {}
+
+      if (existingGender != null) {
         final updatedGender = UserGender(
           id: existingGender.id,
           userId: userId,
@@ -673,41 +977,6 @@ class _UpdateProfileState extends State<UpdateProfile> {
     return true;
   }
 
-  Future<void> _updateContactInfo(String userId, String token) async {
-    final contactInfoUri = Uri.parse(
-        "${baseURL.Urls().baseURL}user/contact-info/user?userId=$userId");
-    final response = await http.get(
-      contactInfoUri,
-      headers: {
-        "Authorization": "Bearer $token",
-        "Content-Type": "application/json",
-      },
-    );
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      String contactInfoId = data["id"];
-      final updateUri = Uri.parse(
-          "${baseURL.Urls().baseURL}user/contact-info/update?userId=$userId&contactInfoId=$contactInfoId");
-      await http.put(
-        updateUri,
-        headers: {
-          "Authorization": "Bearer $token",
-          "Content-Type": "application/json",
-        },
-        body: jsonEncode({
-          "userId": userId,
-          "email": emailController.text.isNotEmpty
-              ? emailController.text.trim()
-              : null,
-          "phone": phoneController.text.isNotEmpty
-              ? phoneController.text.trim()
-              : null,
-        }),
-      );
-    }
-  }
-
   Future<void> _updateLocationInfo(String userId, String token) async {
     final locationUri = Uri.parse(
         "${baseURL.Urls().baseURL}userLocation/findByUserId/$userId");
@@ -725,6 +994,22 @@ class _UpdateProfileState extends State<UpdateProfile> {
       final updateUri = Uri.parse(
           "${baseURL.Urls().baseURL}userLocation/update/$locationInfoId?userId=$userId");
       await http.put(
+        updateUri,
+        headers: {
+          "Authorization": "Bearer $token",
+          "Content-Type": "application/json",
+        },
+        body: jsonEncode({
+          "userId": userId,
+          "locationName": locationTextController.text.trim(),
+          "lattitude": latitude,
+          "longitude": longitude,
+        }),
+      );
+    } else {
+      final updateUri =
+          Uri.parse("${baseURL.Urls().baseURL}userLocation/add");
+      await http.post(
         updateUri,
         headers: {
           "Authorization": "Bearer $token",
@@ -931,7 +1216,6 @@ class _UpdateProfileState extends State<UpdateProfile> {
             },
           ),
         ),
-        // Suggestions List
         if (_showLocationSuggestions && _locationSuggestions.isNotEmpty)
           Container(
             margin: const EdgeInsets.only(top: 6),
@@ -1168,9 +1452,7 @@ class _UpdateProfileState extends State<UpdateProfile> {
             ? null
             : () async {
                 FocusScope.of(context).unfocus();
-                _showLoadingDialog();
                 await _submitForm();
-                if (mounted) Navigator.pop(context);
               },
         style: ElevatedButton.styleFrom(
           backgroundColor: Colors.blue,
@@ -1192,29 +1474,6 @@ class _UpdateProfileState extends State<UpdateProfile> {
                     fontSize: _isMobile ? 15 : 16,
                     fontWeight: FontWeight.bold),
               ),
-      ),
-    );
-  }
-
-  void _showLoadingDialog() {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        content: const Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            CircularProgressIndicator(
-                valueColor: AlwaysStoppedAnimation<Color>(Colors.blue)),
-            SizedBox(height: 16),
-            Text("Updating...",
-                style: TextStyle(fontSize: 16, color: Colors.blue)),
-            SizedBox(height: 8),
-            Text("Please wait",
-                style: TextStyle(fontSize: 12, color: Colors.grey)),
-          ],
-        ),
       ),
     );
   }
@@ -1243,7 +1502,6 @@ class _UpdateProfileState extends State<UpdateProfile> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Header card
                 Container(
                   padding: EdgeInsets.all(_isMobile ? 16 : 24),
                   decoration: BoxDecoration(
@@ -1302,12 +1560,8 @@ class _UpdateProfileState extends State<UpdateProfile> {
                   ),
                 ),
                 const SizedBox(height: 20),
-
-                // Profile image
                 _buildProfileImage(),
                 const SizedBox(height: 24),
-
-                // Form fields
                 _buildTextField(
                   controller: oldNameController,
                   label: "Old user name",
@@ -1381,6 +1635,181 @@ class _UpdateProfileState extends State<UpdateProfile> {
           ),
         ),
       ),
+    );
+  }
+}
+
+// ============================================================
+// Login 2FA dialog — OTP #1 (channel EMAIL/SMS)
+// ============================================================
+class LoginTwoFactorDialog extends StatefulWidget {
+  final String challengeId;
+  final String channel;
+  final String target;
+
+  const LoginTwoFactorDialog({
+    super.key,
+    required this.challengeId,
+    required this.channel,
+    required this.target,
+  });
+
+  @override
+  State<LoginTwoFactorDialog> createState() => _LoginTwoFactorDialogState();
+}
+
+class _LoginTwoFactorDialogState extends State<LoginTwoFactorDialog> {
+  final TextEditingController _codeController = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final code = _codeController.text.trim();
+    if (code.length != 6 || int.tryParse(code) == null) {
+      setState(() => _error = "Enter the 6-digit code");
+      return;
+    }
+    Navigator.of(context).pop(code);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final via = widget.channel.toUpperCase() == "SMS" ? "SMS" : "email";
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: const Text("Two-Factor Verification"),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            "We sent a 6-digit code via $via to\n${widget.target}",
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 14),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            "It expires in 5 minutes. Max 5 attempts.",
+            style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _codeController,
+            keyboardType: TextInputType.number,
+            maxLength: 6,
+            autofocus: true,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 24, letterSpacing: 8),
+            decoration: InputDecoration(
+              counterText: "",
+              errorText: _error,
+              border:
+                  OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(null),
+          child: const Text("Cancel"),
+        ),
+        ElevatedButton(
+          onPressed: _submit,
+          child: const Text("Verify"),
+        ),
+      ],
+    );
+  }
+}
+
+// ============================================================
+// Email 2FA dialog — OTP #2 for the new email
+// ============================================================
+class Email2FADialog extends StatefulWidget {
+  final String challengeId;
+  final String target;
+
+  const Email2FADialog({
+    super.key,
+    required this.challengeId,
+    required this.target,
+  });
+
+  @override
+  State<Email2FADialog> createState() => _Email2FADialogState();
+}
+
+class _Email2FADialogState extends State<Email2FADialog> {
+  final TextEditingController _codeController = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final code = _codeController.text.trim();
+    if (code.length != 6 || int.tryParse(code) == null) {
+      setState(() => _error = "Enter the 6-digit code");
+      return;
+    }
+    Navigator.of(context).pop(code);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: const Text("Verify New Email"),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            "We sent a 6-digit code to\n${widget.target}",
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 14),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            "It expires in 5 minutes. Max 5 attempts.",
+            style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _codeController,
+            keyboardType: TextInputType.number,
+            maxLength: 6,
+            autofocus: true,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 24, letterSpacing: 8),
+            decoration: InputDecoration(
+              counterText: "",
+              errorText: _error,
+              border:
+                  OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(null),
+          child: const Text("Cancel"),
+        ),
+        ElevatedButton(
+          onPressed: _submit,
+          child: const Text("Verify"),
+        ),
+      ],
     );
   }
 }

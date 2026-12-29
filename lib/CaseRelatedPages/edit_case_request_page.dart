@@ -1,14 +1,10 @@
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
-import 'package:advocatechai/AdvocatePages/AdvocateDetailsModel.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
-import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:google_fonts/google_fonts.dart';
-import '../AdvocatePages/AdvocateDetails.dart';
 import '../Utils/BaseURL.dart' as BASE_URL;
 import './case_request.dart';
 import './case_request_service.dart';
@@ -28,18 +24,20 @@ class EditCaseRequestPage extends StatefulWidget {
 class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
   final _formKey = GlobalKey<FormState>();
   final nameCtrl = TextEditingController();
-  late List<AdvocateDetailsModel> advocates = [];
-  late List<String> nameOfAdvocates = [];
   bool loading = false;
-  bool advocateLoading = true;
   late AdvocateSpeciality selectedType;
   late List<String> existingAttachments;
   final List<PlatformFile> newFiles = [];
-  var requestedAdvocateId;
+
+  // Existing advocate (read-only on this page)
+  String? _requestedAdvocateId;
+  String? _requestedAdvocateName;
+  bool _advocateNameLoading = false;
 
   final service = CaseRequestService();
 
-  final List<PageTransitionType> _friendlyAnimations = AnimatedRoute.getCompanySafeAnimations();
+  final List<PageTransitionType> _friendlyAnimations =
+      AnimatedRoute.getCompanySafeAnimations();
 
   PageTransitionType _getRandomAnimation() {
     final random = Random().nextInt(_friendlyAnimations.length);
@@ -53,11 +51,10 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
     selectedType = widget.caseRequest.caseType;
     existingAttachments = List.from(widget.caseRequest.attachmentId);
 
-    if (widget.caseRequest.requestedAdvocateId != null) {
-      requestedAdvocateId = widget.caseRequest.requestedAdvocateId;
+    _requestedAdvocateId = widget.caseRequest.requestedAdvocateId;
+    if (_requestedAdvocateId != null && _requestedAdvocateId!.isNotEmpty) {
+      _loadAdvocateName(_requestedAdvocateId!);
     }
-
-    getTheAdvocatesDetais();
   }
 
   @override
@@ -66,100 +63,73 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
     super.dispose();
   }
 
-  Future<void> getTheAdvocatesDetais() async {
-    try {
-      final uri = Uri.parse("${BASE_URL.Urls().baseURL}advocate/all");
+  // ============================================================
+  // Resolve the advocate's display name from the advocate id.
+  // /advocate/{id} -> userId -> /user/search?userId= -> name
+  // ============================================================
+  Future<void> _loadAdvocateName(String advocateId) async {
+    if (!mounted) return;
+    setState(() => _advocateNameLoading = true);
 
-      SharedPreferences prefs = await SharedPreferences.getInstance();
+    try {
+      final prefs = await SharedPreferences.getInstance();
       final token = prefs.getString('jwt_token') ?? '';
 
-      final response = await http.get(
-        uri,
+      final resp = await http.get(
+        Uri.parse("${BASE_URL.Urls().baseURL}advocate/$advocateId"),
         headers: {
           "content-type": "application/json",
           "Authorization": "Bearer $token",
         },
       );
 
-      if (response.statusCode == 200) {
-        final List body = jsonDecode(response.body);
-
-        List<AdvocateDetailsModel> loadedAdvocates = [];
-        List<String> loadedNames = [];
-
-        for (var item in body) {
-          final advocate = AdvocateDetailsModel.fromJson(item);
-          loadedAdvocates.add(advocate);
-          final name = (advocate.fullName ?? advocate.name) ?? await getAdvocateName(advocate.userId);
-          loadedNames.add(name);
-        }
-
+      if (resp.statusCode != 200) {
+        debugPrint("advocate/$advocateId -> ${resp.statusCode}");
         if (mounted) {
           setState(() {
-            advocates = loadedAdvocates;
-            nameOfAdvocates = loadedNames;
-            advocateLoading = false;
+            _requestedAdvocateName = null;
+            _advocateNameLoading = false;
           });
         }
-      } else {
-        if (mounted) {
-          setState(() {
-            advocateLoading = false;
-          });
+        return;
+      }
+
+      final body = jsonDecode(resp.body);
+
+      // Prefer name/fullName if the advocate object already carries it.
+      String? name = (body["fullName"] ?? body["name"])?.toString();
+
+      // Otherwise look up the user record.
+      if ((name == null || name.trim().isEmpty) && body["userId"] != null) {
+        final userResp = await http.get(
+          Uri.parse(
+              "${BASE_URL.Urls().baseURL}user/search?userId=${body["userId"]}"),
+          headers: {
+            "content-type": "application/json",
+            "Authorization": "Bearer $token",
+          },
+        );
+        if (userResp.statusCode == 200) {
+          final user = jsonDecode(userResp.body);
+          name = (user["fullName"] ?? user["name"])?.toString();
         }
       }
-    } catch (e) {
+
+      if (!mounted) return;
+      setState(() {
+        _requestedAdvocateName =
+            (name != null && name.trim().isNotEmpty) ? name.trim() : null;
+        _advocateNameLoading = false;
+      });
+    } catch (e, st) {
+      debugPrint("_loadAdvocateName error: $e\n$st");
       if (mounted) {
         setState(() {
-          advocateLoading = false;
+          _requestedAdvocateName = null;
+          _advocateNameLoading = false;
         });
       }
-      debugPrint("Error loading advocates: $e");
     }
-  }
-
-  Future<String> getAdvocateName(String? advocateId) async {
-    SharedPreferences prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('jwt_token') ?? '';
-
-    final url = "${BASE_URL.Urls().baseURL}advocate/$advocateId";
-
-    final response = await http.get(
-      Uri.parse(url),
-      headers: {
-        "content-type": "application/json",
-        "Authorization": "Bearer $token",
-      },
-    );
-
-    if (response.statusCode == 200) {
-      final body = jsonDecode(response.body);
-      final userId = body["userId"];
-      return getNameFromUser(userId);
-    } else {
-      return "";
-    }
-  }
-
-  Future<String> getNameFromUser(String? userId) async {
-    SharedPreferences prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('jwt_token') ?? '';
-
-    final url = "${BASE_URL.Urls().baseURL}user/search?userId=$userId";
-
-    final response = await http.get(
-      Uri.parse(url),
-      headers: {
-        "content-type": "application/json",
-        "Authorization": "Bearer $token",
-      },
-    );
-
-    if (response.statusCode == 200) {
-      final body = jsonDecode(response.body);
-      return body["name"] ?? "";
-    }
-    return "";
   }
 
   Future<void> pickFiles() async {
@@ -196,7 +166,9 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
       userId: widget.caseRequest.userId,
       existingFiles: existingAttachments,
       files: newFiles,
-      requestedAdvocateId: requestedAdvocateId,
+      // Re-send the existing advocate so the backend keeps it.
+      // (Service must accept requestedAdvocateId as an optional parameter.)
+      requestedAdvocateId: _requestedAdvocateId,
     );
 
     if (mounted) {
@@ -246,11 +218,11 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
             color: Colors.white,
           ),
         ),
-        backgroundColor: const Color(0xFF1A237E), // Deep Navy
+        backgroundColor: const Color(0xFF1A237E),
         elevation: 0,
         centerTitle: false,
         leading: IconButton(
-          icon: Icon(Icons.arrow_back, color: Colors.white),
+          icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => Navigator.pop(context),
         ),
       ),
@@ -269,13 +241,13 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                       width: double.infinity,
                       padding: const EdgeInsets.all(20),
                       decoration: BoxDecoration(
-                        gradient: LinearGradient(
+                        gradient: const LinearGradient(
                           begin: Alignment.topLeft,
                           end: Alignment.bottomRight,
                           colors: [
-                             Color(0xFF1A237E), // Deep Navy
-                Color(0xFF283593), // Indigo
-                Color(0xFF3949AB), // Lighter Indigo
+                            Color(0xFF1A237E),
+                            Color(0xFF283593),
+                            Color(0xFF3949AB),
                           ],
                         ),
                         borderRadius: BorderRadius.circular(20),
@@ -317,7 +289,7 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                     ),
                     const SizedBox(height: 20),
 
-                    // Case Name
+                    // Case Description
                     Container(
                       padding: const EdgeInsets.all(16),
                       decoration: _cardDecoration(),
@@ -326,7 +298,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                         children: [
                           Row(
                             children: [
-                              Icon(Icons.description, size: 18, color: Colors.purple),
+                              const Icon(Icons.description,
+                                  size: 18, color: Colors.purple),
                               const SizedBox(width: 8),
                               Text(
                                 "Case Description",
@@ -342,31 +315,70 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                           TextFormField(
                             controller: nameCtrl,
                             style: GoogleFonts.inter(fontSize: 16),
+                            minLines: 5,
+                            maxLines: 10,
+                            keyboardType: TextInputType.multiline,
+                            textAlignVertical: TextAlignVertical.top,
                             decoration: InputDecoration(
-                              hintText: "Enter case description",
-                              hintStyle: GoogleFonts.inter(color: Colors.grey[400]),
+                              labelText: "Description",
+                              labelStyle: GoogleFonts.inter(
+                                color: Colors.purple,
+                                fontWeight: FontWeight.w500,
+                              ),
+                              hintText:
+                                  "Describe your case in detail (parties, dates, facts, what help you need)...",
+                              hintStyle:
+                                  GoogleFonts.inter(color: Colors.grey[400]),
+                              alignLabelWithHint: true,
+                              filled: true,
+                              fillColor: Colors.grey[50],
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
-                                borderSide: BorderSide(color: Colors.grey[300]!),
+                                borderSide:
+                                    BorderSide(color: Colors.grey[300]!),
                               ),
                               enabledBorder: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
-                                borderSide: BorderSide(color: Colors.grey[300]!),
+                                borderSide:
+                                    BorderSide(color: Colors.grey[300]!),
                               ),
                               focusedBorder: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
-                                borderSide: const BorderSide(color: Colors.purple),
+                                borderSide: const BorderSide(
+                                    color: Colors.purple, width: 1.6),
                               ),
-                              contentPadding: const EdgeInsets.all(14),
+                              errorBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: const BorderSide(
+                                    color: Colors.red, width: 1.2),
+                              ),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 14),
                             ),
-                            validator: (v) => v == null || v.isEmpty ? "Required" : null,
+                            validator: (v) {
+                              if (v == null || v.trim().isEmpty) {
+                                return "Case description is required";
+                              }
+                              if (v.trim().length < 10) {
+                                return "Please write at least 10 characters";
+                              }
+                              return null;
+                            },
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            "Be specific — this helps the advocate understand your case faster.",
+                            style: GoogleFonts.inter(
+                              fontSize: 12,
+                              color: Colors.grey[500],
+                            ),
                           ),
                         ],
                       ),
                     ),
                     const SizedBox(height: 16),
 
-                    // Case Type Selection
+                    // Case Type
                     Container(
                       padding: const EdgeInsets.all(16),
                       decoration: _cardDecoration(),
@@ -375,7 +387,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                         children: [
                           Row(
                             children: [
-                              Icon(Icons.category, size: 18, color: Colors.purple),
+                              const Icon(Icons.category,
+                                  size: 18, color: Colors.purple),
                               const SizedBox(width: 8),
                               Text(
                                 "Case Type",
@@ -394,24 +407,29 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                             decoration: InputDecoration(
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
-                                borderSide: BorderSide(color: Colors.grey[300]!),
+                                borderSide:
+                                    BorderSide(color: Colors.grey[300]!),
                               ),
                               enabledBorder: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
-                                borderSide: BorderSide(color: Colors.grey[300]!),
+                                borderSide:
+                                    BorderSide(color: Colors.grey[300]!),
                               ),
                               focusedBorder: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
-                                borderSide: const BorderSide(color: Colors.purple),
+                                borderSide: const BorderSide(
+                                    color: Colors.purple, width: 1.6),
                               ),
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 8),
                             ),
                             items: AdvocateSpeciality.values.map((type) {
                               return DropdownMenuItem(
                                 value: type,
                                 child: Row(
                                   children: [
-                                    Icon(type.icon, size: 20, color: Colors.purple),
+                                    Icon(type.icon,
+                                        size: 20, color: Colors.purple),
                                     const SizedBox(width: 12),
                                     Expanded(
                                       child: Text(
@@ -436,8 +454,9 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                     ),
                     const SizedBox(height: 16),
 
-                    // Select Advocate
-                    if (!advocateLoading && advocates.isNotEmpty)
+                    // ================= REQUESTED ADVOCATE (read-only) =================
+                    if (_requestedAdvocateId != null &&
+                        _requestedAdvocateId!.isNotEmpty)
                       Container(
                         padding: const EdgeInsets.all(16),
                         decoration: _cardDecoration(),
@@ -446,10 +465,11 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                           children: [
                             Row(
                               children: [
-                                Icon(Icons.people, size: 18, color: Colors.purple),
+                                const Icon(Icons.people,
+                                    size: 18, color: Colors.purple),
                                 const SizedBox(width: 8),
                                 Text(
-                                  "Select Advocate",
+                                  "Requested Advocate",
                                   style: GoogleFonts.inter(
                                     fontSize: 14,
                                     fontWeight: FontWeight.w600,
@@ -459,68 +479,85 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                               ],
                             ),
                             const SizedBox(height: 12),
-                            DropdownButtonFormField<String>(
-                              value: requestedAdvocateId,
-                              isExpanded: true,
-                              decoration: InputDecoration(
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide(color: Colors.grey[300]!),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide(color: Colors.grey[300]!),
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: const BorderSide(color: Colors.purple),
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: Colors.grey[50],
+                                borderRadius: BorderRadius.circular(12),
+                                border:
+                                    Border.all(color: Colors.grey[300]!),
                               ),
-                              items: advocates.asMap().entries.map((e) {
-                                return DropdownMenuItem(
-                                  value: e.value.id,
-                                  child: Row(
-                                    children: [
-                                      CircleAvatar(
-                                        radius: 14,
-                                        backgroundColor: Colors.purple.withOpacity(0.1),
-                                        child: Text(
-                                          nameOfAdvocates[e.key][0].toUpperCase(),
-                                          style: GoogleFonts.inter(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.bold,
-                                            color: Colors.purple,
+                              child: Row(
+                                children: [
+                                  CircleAvatar(
+                                    radius: 18,
+                                    backgroundColor:
+                                        Colors.purple.withOpacity(0.12),
+                                    child: _advocateNameLoading
+                                        ? const SizedBox(
+                                            width: 16,
+                                            height: 16,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.purple,
+                                            ),
+                                          )
+                                        : Text(
+                                            (_requestedAdvocateName ??
+                                                    "A")
+                                                .substring(0, 1)
+                                                .toUpperCase(),
+                                            style: GoogleFonts.inter(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.bold,
+                                              color: Colors.purple,
+                                            ),
                                           ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 10),
-                                      Expanded(
-                                        child: Text(
-                                          nameOfAdvocates[e.key],
-                                          style: GoogleFonts.inter(fontSize: 14),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ),
-                                    ],
                                   ),
-                                );
-                              }).toList(),
-                              onChanged: (v) {
-                                setState(() {
-                                  requestedAdvocateId = v;
-                                });
-                              },
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Text(
+                                      _advocateNameLoading
+                                          ? "Loading..."
+                                          : (_requestedAdvocateName ??
+                                              "Advocate"),
+                                      style: GoogleFonts.inter(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.grey[800],
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Icon(Icons.lock_outline,
+                                      size: 18, color: Colors.grey[500]),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Icon(Icons.info_outline,
+                                    size: 14, color: Colors.grey[500]),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    "The requested advocate cannot be changed after the case is created.",
+                                    style: GoogleFonts.inter(
+                                      fontSize: 11,
+                                      color: Colors.grey[500],
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                         ),
                       ),
-                    if (advocateLoading) 
-                      const Padding(
-                        padding: EdgeInsets.all(16),
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                    const SizedBox(height: 16),
+                    if (_requestedAdvocateId != null &&
+                        _requestedAdvocateId!.isNotEmpty)
+                      const SizedBox(height: 16),
 
                     // Existing Attachments
                     Container(
@@ -531,7 +568,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                         children: [
                           Row(
                             children: [
-                              Icon(Icons.attach_file, size: 18, color: Colors.purple),
+                              const Icon(Icons.attach_file,
+                                  size: 18, color: Colors.purple),
                               const SizedBox(width: 8),
                               Text(
                                 "Existing Attachments",
@@ -562,7 +600,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                               shrinkWrap: true,
                               physics: const NeverScrollableScrollPhysics(),
                               itemCount: existingAttachments.length,
-                              separatorBuilder: (_, __) => const SizedBox(height: 8),
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 8),
                               itemBuilder: (_, index) {
                                 final id = existingAttachments[index];
                                 return Container(
@@ -575,12 +614,15 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                                     children: [
                                       InkWell(
                                         onTap: () => _viewAttachment(id),
-                                        borderRadius: BorderRadius.circular(8),
+                                        borderRadius:
+                                            BorderRadius.circular(8),
                                         child: Container(
                                           padding: const EdgeInsets.all(8),
                                           decoration: BoxDecoration(
-                                            color: Colors.purple.withOpacity(0.1),
-                                            borderRadius: BorderRadius.circular(8),
+                                            color:
+                                                Colors.purple.withOpacity(0.1),
+                                            borderRadius:
+                                                BorderRadius.circular(8),
                                           ),
                                           child: const Icon(
                                             Icons.insert_drive_file,
@@ -594,7 +636,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                                         child: InkWell(
                                           onTap: () => _viewAttachment(id),
                                           child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
                                             children: [
                                               Text(
                                                 "Attachment ${id.substring(0, id.length > 8 ? 8 : id.length)}...",
@@ -616,8 +659,10 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                                         ),
                                       ),
                                       IconButton(
-                                        icon: const Icon(Icons.delete, color: Colors.red, size: 20),
-                                        onPressed: () => deleteExistingAttachment(id),
+                                        icon: const Icon(Icons.delete,
+                                            color: Colors.red, size: 20),
+                                        onPressed: () =>
+                                            deleteExistingAttachment(id),
                                       ),
                                     ],
                                   ),
@@ -638,7 +683,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                         children: [
                           Row(
                             children: [
-                              Icon(Icons.add_circle, size: 18, color: Colors.purple),
+                              const Icon(Icons.add_circle,
+                                  size: 18, color: Colors.purple),
                               const SizedBox(width: 8),
                               Text(
                                 "Add New Files",
@@ -658,7 +704,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                             style: ElevatedButton.styleFrom(
                               backgroundColor: Colors.purple,
                               foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 16, vertical: 10),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(10),
                               ),
@@ -670,7 +717,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                               shrinkWrap: true,
                               physics: const NeverScrollableScrollPhysics(),
                               itemCount: newFiles.length,
-                              separatorBuilder: (_, __) => const SizedBox(height: 8),
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 8),
                               itemBuilder: (_, index) {
                                 final file = newFiles[index];
                                 return Container(
@@ -684,8 +732,10 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                                       Container(
                                         padding: const EdgeInsets.all(8),
                                         decoration: BoxDecoration(
-                                          color: Colors.green.withOpacity(0.1),
-                                          borderRadius: BorderRadius.circular(8),
+                                          color:
+                                              Colors.green.withOpacity(0.1),
+                                          borderRadius:
+                                              BorderRadius.circular(8),
                                         ),
                                         child: const Icon(
                                           Icons.insert_drive_file,
@@ -706,7 +756,8 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                                         ),
                                       ),
                                       IconButton(
-                                        icon: const Icon(Icons.close, color: Colors.red, size: 20),
+                                        icon: const Icon(Icons.close,
+                                            color: Colors.red, size: 20),
                                         onPressed: () {
                                           setState(() {
                                             newFiles.removeAt(index);
@@ -730,7 +781,7 @@ class _EditCaseRequestPageState extends State<EditCaseRequestPage> {
                       child: ElevatedButton(
                         onPressed: update,
                         style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF1A237E), // Deep Navy
+                          backgroundColor: const Color(0xFF1A237E),
                           foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(vertical: 14),
                           shape: RoundedRectangleBorder(

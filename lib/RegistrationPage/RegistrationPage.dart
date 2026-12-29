@@ -642,7 +642,7 @@ class _RegistrationPageState extends State<RegistrationPage> {
 
     try {
       final uri = Uri.parse(
-        'https://photon.komoot.io/api/?q=${Uri.encodeComponent(query)}&limit=50',
+        'https://photon.komoot.io/api/?q=${Uri.encodeComponent(query)}&limit=50&countrycode=BD',
       );
       final response = await http.get(
         uri,
