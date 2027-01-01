@@ -7,7 +7,11 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../CaseRelatedPages/CaseDetailsPage.dart';
+import '../CaseRelatedPages/case_request_details_page.dart';
+import '../QuestionPages/QuestionListPage.dart';
 import '../CaseRelatedPages/case_model.dart';
+import '../CaseRelatedPages/case_request.dart';
+import '../CaseRelatedPages/case_request_service.dart';
 import '../CaseRelatedPages/case_service.dart';
 import '../ChatRelatedPages/chat_screen.dart';
 import '../GroupChat/GroupChatScreen.dart';
@@ -303,6 +307,39 @@ class _NotificationPageState extends State<NotificationPage>
           ),
         ),
       );
+    } else if(className == 'CaseRequestDetailsPage') {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('jwt_token');
+      final caseId = params['caseId'];
+      if (token == null || caseId == null) return;
+      try {
+        final CaseRequest? caseModel =
+            await CaseRequestService().get(caseId);
+        if (!mounted) return;
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => CaseRequestDetailsPage(
+              caseRequest: caseModel!,
+            ),
+          ),
+        );
+      } catch (e) {
+        debugPrint('❌ Failed to open case: $e');
+      }  
+
+    } else if(className == 'QuestionTypesPage') {
+
+      String questionType = params['questionsTypes'] ?? '';
+      Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => QuestionListPage(
+              type: questionType
+            ),
+          ),
+        );
+
     }
   }
 
